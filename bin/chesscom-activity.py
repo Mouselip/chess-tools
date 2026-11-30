@@ -26,8 +26,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-VERSION = "1.0.0"
-USER_AGENT = "chesscom-activity/1.0.0 (contact: local-cli-audit)"
+VERSION = "1.0.1"
+USER_AGENT = "chesscom-activity/1.0.1 (contact: local-cli-audit)"
 TIME_CLASSES = ("bullet", "blitz", "rapid", "daily")
 
 
@@ -255,6 +255,8 @@ def main() -> int:
 
     for tc in played_tcs:
         tc_active = {month_to_index(ym) for ym, c in monthly_counts.items() if c[tc] > 0}
+        tc_active_count = len(tc_active)
+        total_pct = round((tc_active_count / total_span_months) * 100) if total_span_months else 0
         print(f"\n{tc.capitalize()} ({totals[tc]} games):")
         tc_gaps = find_gaps(start_idx, end_idx, tc_active)
         if not tc_gaps:
@@ -266,7 +268,10 @@ def main() -> int:
                     f"  {index_to_month(g_start)} to {index_to_month(g_end)} : "
                     f"{format_duration(g_len)}{ongoing}"
                 )
-        print(f"  Active {tc.capitalize()}: {len(tc_active)} out of {active_month_count} months")
+        print(
+            f"  Active {tc.capitalize()}: {tc_active_count} of {active_month_count} active months "
+            f"({total_pct}% of {total_span_months} total months)"
+        )
 
     return 0
 
