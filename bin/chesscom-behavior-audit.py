@@ -34,7 +34,7 @@ from typing import Dict, Iterable, List, Optional, Tuple
 import chess
 import chess.pgn
 
-__version__ = "1.0.0"
+__version__ = "1.0.1"
 
 PIECE_VALUES = {
     chess.PAWN: 1,
@@ -1278,7 +1278,7 @@ def render_report(records: List[Dict], fallback_username: str) -> str:
             r["endgame_entry_move"] for r in eg_games if r["endgame_entry_move"]
         )
         lines.append(
-            f"  Reached Endgame (<=14 mat)   : {len(eg_games):3d}/{total} games ({pct(len(eg_games), total).strip()}), "
+            f"  Reached Endgame (<=14 material): {len(eg_games):3d}/{total} games ({pct(len(eg_games), total).strip()}), "
             f"avg entry move {avg_eg:.1f} | W-D-L {ew:2d}-{ed:2d}-{el:2d} (Score: {escore:5.1f}%)"
         )
         lines.extend(
@@ -1292,14 +1292,15 @@ def render_report(records: List[Dict], fallback_username: str) -> str:
             )
         )
     else:
-        lines.append("  Reached Endgame (<=14 mat)   :   0 games")
+        lines.append("  Reached Endgame (<=14 material):   0 games")
 
     # 5. Clock Management & Timeouts
     won_to = sum(1 for r in records if r["won_on_time"])
     lost_to = sum(1 for r in records if r["lost_on_time"])
     clk_games = [r for r in records if r["has_clocks"]]
 
-    clk_lbl_w = max(26, len(f"{username} Clock < 1:00") + 2)
+    non_to_lbl = "Avg Clock Left (Non-Timeout Losses)"
+    clk_lbl_w = max(len(non_to_lbl) + 2, len(f"{username} Clock < 1:00") + 2)
     lines.append("\n[5] CLOCK MANAGEMENT & TIMEOUTS")
     lines.append(
         f"  {'Games Won on Time':<{clk_lbl_w}}: {won_to:3d}/{w} wins ({pct(won_to, w).strip()})"
@@ -1374,7 +1375,7 @@ def render_report(records: List[Dict], fallback_username: str) -> str:
         ]
         if non_to_losses:
             lines.append(
-                f"  {'Avg Clock Left (Non-TO L)':<{clk_lbl_w}}: {format_seconds(statistics.mean(non_to_losses))} "
+                f"  {non_to_lbl:<{clk_lbl_w}}: {format_seconds(statistics.mean(non_to_losses))} "
                 f"(median {format_seconds(statistics.median(non_to_losses))})"
             )
     else:
