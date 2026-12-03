@@ -34,7 +34,7 @@ from typing import Dict, Iterable, List, Optional, Tuple
 import chess
 import chess.pgn
 
-__version__ = "1.0.1"
+__version__ = "1.0.2"
 
 PIECE_VALUES = {
     chess.PAWN: 1,
@@ -56,7 +56,10 @@ def parse_args() -> argparse.Namespace:
     %(prog)s -u Mouselip -l games.pgn
 """
     parser = argparse.ArgumentParser(
-        description="Audit observable chess playing tendencies from a local PGN file.",
+        description=(
+            "Audit observable chess playing tendencies from a local PGN file "
+            "(Chess.com monthly PGN archives recommended for full ECO/opening and clock telemetry)."
+        ),
         epilog=epilog,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -155,11 +158,140 @@ def format_seconds(sec: float) -> str:
     return f"{rem:.1f}s"
 
 
+ECO_FALLBACK_NAMES: Dict[str, str] = {
+    "A00": "Uncommon Opening",
+    "A04": "Reti Opening",
+    "A10": "English Opening",
+    "A20": "English Opening: Reversed Sicilian",
+    "A40": "Queen's Pawn Game",
+    "A45": "Indian Defense",
+    "B00": "King's Pawn Opening",
+    "B01": "Scandinavian Defense",
+    "B02": "Alekhine's Defense",
+    "B06": "Modern Defense",
+    "B07": "Pirc Defense",
+    "B10": "Caro-Kann Defense",
+    "B12": "Caro-Kann Defense: Advance Variation",
+    "B20": "Sicilian Defense",
+    "B21": "Sicilian Defense: Grand Prix / Smith-Morra",
+    "B22": "Sicilian Defense: Alapin Variation",
+    "B23": "Sicilian Defense: Closed",
+    "B30": "Sicilian Defense: Old Sicilian",
+    "B40": "Sicilian Defense: French Variation",
+    "B50": "Sicilian Defense",
+    "B70": "Sicilian Defense: Dragon Variation",
+    "B80": "Sicilian Defense: Scheveningen Variation",
+    "B90": "Sicilian Defense: Najdorf Variation",
+    "C00": "French Defense",
+    "C02": "French Defense: Advance Variation",
+    "C10": "French Defense: Rubinstein / Classical",
+    "C20": "King's Pawn Game",
+    "C40": "King's Knight Opening",
+    "C42": "Petrov's Defense",
+    "C44": "King's Pawn Game: Scotch / Ponziani",
+    "C45": "Scotch Game",
+    "C50": "Italian Game",
+    "C55": "Italian Game: Two Knights Defense",
+    "C60": "Ruy Lopez",
+    "C65": "Ruy Lopez: Berlin Defense",
+    "D00": "Queen's Pawn Game",
+    "D02": "London System / Queen's Pawn",
+    "D06": "Queen's Gambit",
+    "D10": "Slav Defense",
+    "D20": "Queen's Gambit Accepted",
+    "D30": "Queen's Gambit Declined",
+    "D37": "Queen's Gambit Declined: Classical",
+    "E00": "Catalan / Indian Defense",
+    "E60": "King's Indian Defense",
+    "E61": "King's Indian Defense",
+    "E70": "King's Indian Defense",
+    "E80": "King's Indian Defense: Samisch",
+    "E90": "King's Indian Defense: Classical",
+}
+
+DOTTED_MOVE_RE = re.compile(r"\.{3}\d+\..*$")
+MOVE_SLUG_RE = re.compile(
+    r"-(?:with-\d+.*|\d+(?:\.{1,3}.*)?|O-O(?:-O)?.*|[KQRBN]?[a-h]?[1-8]?x?[a-h][1-8].*)$"
+)
+WORD_FIXES = {
+    "Kings": "King's",
+    "Queens": "Queen's",
+    "Alekhines": "Alekhine's",
+    "Petrovs": "Petrov's",
+    "Philidors": "Philidor's",
+    "Benonis": "Benoni's",
+    "Birds": "Bird's",
+    "Larsens": "Larsen's",
+    "Nimzowitschs": "Nimzowitsch's",
+    "Tarraschs": "Tarrasch's",
+    "Owens": "Owen's",
+    "Vans": "Van's",
+    "OKelly": "O'Kelly",
+}
+PHRASE_FIXES = (
+    ("Van t ", "Van 't "),
+    ("Caro Kann", "Caro-Kann"),
+    ("Mieses Kotrc", "Mieses-Kotrc"),
+    ("Milner Barry", "Milner-Barry"),
+    ("Max Lange", "Max-Lange"),
+    ("Two Knights", "Two-Knights"),
+    ("7.O O", "7.O-O"),
+)
+
+
 def normalize_eco(eco_raw: str) -> str:
     eco = eco_raw.strip().upper()
     if len(eco) >= 3 and eco[0] in "ABCDE" and eco[1:3].isdigit():
         return eco[:3]
     return "UNK"
+
+
+def extract_opening_name(headers: chess.pgn.Headers, eco_code: str) -> str:
+    opening_hdr = headers.get("Opening", "").strip()
+    if opening_hdr and opening_hdr not in ("?", "-"):
+        return opening_hdr
+
+    eco_url = headers.get("ECOUrl", "").strip()
+    if "/openings/" in eco_url:
+        slug = eco_url.split("/openings/", 1)[1].split("?", 1)[0].strip("/")
+        slug = DOTTED_MOVE_RE.sub("", slug)
+        slug = MOVE_SLUG_RE.sub("", slug)
+        words = [w for w in slug.split("-") if w]
+        if words:
+            cleaned = " ".join(WORD_FIXES.get(w, w) for w in words)
+            for old, new in PHRASE_FIXES:
+                cleaned = cleaned.replace(old, new)
+            return cleaned
+
+    return ECO_FALLBACK_NAMES.get(eco_code, "Unknown Opening")
+
+
+def resolve_eco_names(records: List[Dict]) -> Dict[str, str]:
+    """Map each ECO code to its most frequent opening name in the record set."""
+    counts: Dict[str, Counter] = defaultdict(Counter)
+    for r in records:
+        eco = r.get("eco", "UNK").upper()
+        op = r.get("opening")
+        if eco != "UNK" and op and op != "Unknown Opening":
+            counts[eco][op] += 1
+
+    resolved: Dict[str, str] = {}
+    for eco, c in counts.items():
+        resolved[eco] = c.most_common(1)[0][0]
+    for eco, fallback in ECO_FALLBACK_NAMES.items():
+        resolved.setdefault(eco, fallback)
+    return resolved
+
+
+def format_eco_with_name(
+    eco: str, eco_names: Dict[str, str], max_name_len: Optional[int] = None
+) -> str:
+    name = eco_names.get(eco.upper())
+    if not name or name == "Unknown Opening":
+        return eco.upper()
+    if max_name_len is not None and len(name) > max_name_len:
+        name = name[: max_name_len - 3].rstrip() + "..."
+    return f"{eco.upper()}: {name}"
 
 
 def possessive(name: str) -> str:
@@ -278,6 +410,7 @@ def analyze_game(
         return None, f"unfinished_result:{result_str}"
 
     eco_code = normalize_eco(headers.get("ECO", ""))
+    opening_name = extract_opening_name(headers, eco_code)
     termination = headers.get("Termination", "").lower()
     is_timeout = "time" in termination
     won_on_time = outcome == "W" and is_timeout
@@ -466,6 +599,7 @@ def analyze_game(
         "matched_name": matched_name,
         "color": "White" if user_color == chess.WHITE else "Black",
         "eco": eco_code,
+        "opening": opening_name,
         "outcome": outcome,
         "won_on_time": won_on_time,
         "lost_on_time": lost_on_time,
@@ -568,6 +702,7 @@ def find_eco_drivers_for_subset(
     subset_recs: List[Dict],
     baseline_score: float,
     positive: bool,
+    eco_names: Dict[str, str],
     min_games: int = 10,
 ) -> List[str]:
     """Identify White/Black ECO codes inside a subset that drive wins or losses."""
@@ -582,19 +717,23 @@ def find_eco_drivers_for_subset(
             continue
         sc = wdl_summary(recs)[3]
         delta = sc - baseline_score
+        eco_lbl = format_eco_with_name(eco, eco_names)
         if positive and delta >= 3.0:
             impact = delta * len(recs)
-            drivers.append((impact, f"{color} {eco} ({sc:.1f}%, {len(recs)} games)"))
+            drivers.append((impact, f"{color} {eco_lbl}: {sc:.1f}% ({len(recs)} games)"))
         elif not positive and delta <= -3.0:
             impact = delta * len(recs)
-            drivers.append((impact, f"{color} {eco} ({sc:.1f}%, {len(recs)} games)"))
+            drivers.append((impact, f"{color} {eco_lbl}: {sc:.1f}% ({len(recs)} games)"))
 
     drivers.sort(key=lambda x: x[0], reverse=positive)
     return [item[1] for item in drivers[:3]]
 
 
 def synthesize_repertoire(
-    records: List[Dict], baseline_score: float, username: str
+    records: List[Dict],
+    baseline_score: float,
+    username: str,
+    eco_names: Dict[str, str],
 ) -> List[str]:
     """Synthesize color balance, repertoire concentration, and top/bottom ECOs."""
     lines: List[str] = []
@@ -635,7 +774,9 @@ def synthesize_repertoire(
         top3_pct = 100.0 * top3_games / len(c_recs)
         rare_games = sum(cnt for _, cnt in eco_counts.items() if cnt < 5)
         rare_pct = 100.0 * rare_games / len(c_recs)
-        top3_names = "/".join(eco.upper() for eco, _ in top3)
+        top3_names = ", ".join(
+            format_eco_with_name(eco, eco_names) for eco, _ in top3
+        )
 
         if top3_pct >= 35.0:
             conc_parts.append(
@@ -670,7 +811,8 @@ def synthesize_repertoire(
             e_score = wdl_summary(e_recs)[3]
             delta_vs_color = e_score - c_base
             impact = delta_vs_color * len(e_recs)
-            label = f"{color_label} {eco_code.upper()} ({e_score:.1f}%, {len(e_recs)} games)"
+            eco_lbl = format_eco_with_name(eco_code, eco_names)
+            label = f"{color_label} {eco_lbl}: {e_score:.1f}% ({len(e_recs)} games)"
             if delta_vs_color >= 3.0 and e_score >= baseline_score:
                 eco_weapons.append((impact, label))
             elif delta_vs_color <= -4.0:
@@ -681,20 +823,23 @@ def synthesize_repertoire(
 
     if eco_weapons:
         lines.append(
-            "Top ECO Weapons: " + ", ".join(item[1] for item in eco_weapons[:3]) + "."
+            "Top ECO Weapons:\n"
+            + "\n".join(f"  - {item[1]}" for item in eco_weapons[:3])
         )
     if eco_drags:
         lines.append(
-            "Biggest ECO Drags (vs. Color Avg): "
-            + ", ".join(item[1] for item in eco_drags[:3])
-            + "."
+            "Biggest ECO Drags (vs. Color Avg):\n"
+            + "\n".join(f"  - {item[1]}" for item in eco_drags[:3])
         )
 
     return lines
 
 
 def build_narrative_synthesis(
-    records: List[Dict], baseline_score: float, username: str
+    records: List[Dict],
+    baseline_score: float,
+    username: str,
+    eco_names: Dict[str, str],
 ) -> Dict:
     total = len(records)
     user_cap = cap_first(username)
@@ -956,7 +1101,7 @@ def build_narrative_synthesis(
         )
 
     # Repertoire & ECO synthesis
-    repertoire_notes = synthesize_repertoire(records, baseline_score, username)
+    repertoire_notes = synthesize_repertoire(records, baseline_score, username, eco_names)
 
     # Plain-English Strengths & Weaknesses (ranked by weighted impact vs baseline)
     descriptions = {
@@ -989,7 +1134,7 @@ def build_narrative_synthesis(
             raw_key = f"{label_prefix}: {b_name}"
             eco_drivers = (
                 find_eco_drivers_for_subset(
-                    b_recs, baseline_score, positive=(delta > 0), min_games=10
+                    b_recs, baseline_score, positive=(delta > 0), eco_names=eco_names, min_games=10
                 )
                 if abs(delta) >= 1.0
                 else []
@@ -1020,7 +1165,7 @@ def build_narrative_synthesis(
         if abs(impact) > 0.25:
             eco_drivers = (
                 find_eco_drivers_for_subset(
-                    e_recs, baseline_score, positive=(delta > 0), min_games=10
+                    e_recs, baseline_score, positive=(delta > 0), eco_names=eco_names, min_games=10
                 )
                 if abs(delta) >= 1.0
                 else []
@@ -1043,7 +1188,7 @@ def build_narrative_synthesis(
         impact = delta * (len(eg_games) / total)
         eco_drivers = (
             find_eco_drivers_for_subset(
-                eg_games, baseline_score, positive=(delta > 0), min_games=10
+                eg_games, baseline_score, positive=(delta > 0), eco_names=eco_names, min_games=10
             )
             if abs(delta) >= 1.0
             else []
@@ -1066,7 +1211,7 @@ def build_narrative_synthesis(
             impact = delta * (len(user_tt) / total)
             eco_drivers = (
                 find_eco_drivers_for_subset(
-                    user_tt, baseline_score, positive=(delta > 0), min_games=10
+                    user_tt, baseline_score, positive=(delta > 0), eco_names=eco_names, min_games=10
                 )
                 if abs(delta) >= 1.0
                 else []
@@ -1088,7 +1233,7 @@ def build_narrative_synthesis(
             impact = delta * (len(opp_tt) / total)
             eco_drivers = (
                 find_eco_drivers_for_subset(
-                    opp_tt, baseline_score, positive=(delta > 0), min_games=10
+                    opp_tt, baseline_score, positive=(delta > 0), eco_names=eco_names, min_games=10
                 )
                 if abs(delta) >= 1.0
                 else []
@@ -1128,6 +1273,7 @@ def render_report(records: List[Dict], fallback_username: str) -> str:
     name_counts = Counter(r["matched_name"] for r in records if r.get("matched_name"))
     username = name_counts.most_common(1)[0][0] if name_counts else fallback_username
 
+    eco_names = resolve_eco_names(records)
     lines: List[str] = []
     w, d, l, score = wdl_summary(records)
     now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
@@ -1163,12 +1309,14 @@ def render_report(records: List[Dict], fallback_username: str) -> str:
 
         major_ecos.sort(key=lambda x: len(x[1]), reverse=True)
         for eco_code, e_recs in major_ecos:
+            eco_lbl = format_eco_with_name(eco_code, eco_names)
             ew, ed, el, escore = wdl_summary(e_recs)
             c_counts = Counter(r["center_type"] for r in e_recs)
             top_center, top_cnt = c_counts.most_common(1)[0]
             top_center_pct = 100.0 * top_cnt / len(e_recs)
+            lines.append(f"    - {eco_lbl}")
             lines.append(
-                f"    - {eco_code:<16}: {len(e_recs):3d} games ({pct(len(e_recs), len(c_recs))}) | "
+                f"        {len(e_recs):3d} games ({pct(len(e_recs), len(c_recs))}) | "
                 f"W-D-L {ew:2d}-{ed:2d}-{el:2d} ({escore:5.1f}%) | "
                 f"Center: {top_center} ({top_center_pct:.0f}%)"
             )
@@ -1178,8 +1326,9 @@ def render_report(records: List[Dict], fallback_username: str) -> str:
             c_counts = Counter(r["center_type"] for r in other_recs)
             top_center, top_cnt = c_counts.most_common(1)[0]
             top_center_pct = 100.0 * top_cnt / len(other_recs)
+            lines.append("    - Other (<5 games)")
             lines.append(
-                f"    - {'Other (<5 games)':<16}: {len(other_recs):3d} games ({pct(len(other_recs), len(c_recs))}) | "
+                f"        {len(other_recs):3d} games ({pct(len(other_recs), len(c_recs))}) | "
                 f"W-D-L {ow:2d}-{od:2d}-{ol:2d} ({oscore:5.1f}%) | "
                 f"Center: {top_center} ({top_center_pct:.0f}%)"
             )
@@ -1384,7 +1533,7 @@ def render_report(records: List[Dict], fallback_username: str) -> str:
         )
 
     # 6. Plain-English Behavioral Synthesis
-    syn = build_narrative_synthesis(records, score, username)
+    syn = build_narrative_synthesis(records, score, username, eco_names)
     lines.append("\n[6] BEHAVIORAL SYNTHESIS (PLAIN-ENGLISH SUMMARY)")
     lines.append(f"  Overall Style: {syn['archetype']}")
     for line in textwrap.wrap(syn["archetype_desc"], width=70):
@@ -1399,9 +1548,13 @@ def render_report(records: List[Dict], fallback_username: str) -> str:
     if syn["repertoire_notes"]:
         lines.append("\n  Repertoire & Color Balance:")
         for r_note in syn["repertoire_notes"]:
-            wrapped = textwrap.wrap(r_note, width=70, subsequent_indent="    ")
-            for line in wrapped:
-                lines.append(f"    {line}")
+            if "\n" in r_note:
+                for raw_line in r_note.splitlines():
+                    lines.append(f"    {raw_line}")
+            else:
+                wrapped = textwrap.wrap(r_note, width=70, subsequent_indent="    ")
+                for line in wrapped:
+                    lines.append(f"    {line}")
 
     if syn["strengths"]:
         lines.append(f"\n  Where {username} Scores Best (vs. Baseline):")
@@ -1410,7 +1563,9 @@ def render_report(records: List[Dict], fallback_username: str) -> str:
                 f"    + {desc}: {sc:.1f}% ({sc - score:+.1f}% across {cnt} games)"
             )
             if eco_drivers:
-                lines.append(f"        Main ECO drivers: {', '.join(eco_drivers)}")
+                lines.append("        Main ECO drivers:")
+                for drv in eco_drivers:
+                    lines.append(f"          - {drv}")
 
     if syn["weaknesses"]:
         lines.append(f"\n  Where {username} Gives Back Points (vs. Baseline):")
@@ -1419,7 +1574,9 @@ def render_report(records: List[Dict], fallback_username: str) -> str:
                 f"    - {desc}: {sc:.1f}% ({sc - score:+.1f}% across {cnt} games)"
             )
             if eco_drivers:
-                lines.append(f"        Main ECO drivers: {', '.join(eco_drivers)}")
+                lines.append("        Main ECO drivers:")
+                for drv in eco_drivers:
+                    lines.append(f"          - {drv}")
 
     lines.append("=" * 74)
     return "\n".join(lines)
