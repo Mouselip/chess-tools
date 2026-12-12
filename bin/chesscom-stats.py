@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # ==============================================================================
 # Script:      chesscom-stats.py
-# Version:     1.2.4
+# Version:     1.2.5
 # Author:      Tyrin R. Price
 # Copyright:   Copyright (C) 2026 Tyrin R. Price
 # License:     GNU General Public License v3.0 or later (GPL-3.0-or-later)
@@ -16,11 +16,12 @@
 Fetches player archive data directly from the Chess.com Public API and tallies
 Win/Draw/Loss stats, Score (W + 0.5 * D) with Score %, player rating range
 (Low and Peak), and opponent rating summaries (Average, Lowest, and Peak with
-opponent names and W/L/D records) across rolling windows, yearly totals, or
-custom date ranges, with optional rated-only filtering and log file output.
+opponent names and W/L/D records) across chronological yearly totals and
+All Time / YTD / 90d / 30d / 7d windows (or custom date ranges), with
+optional rated-only filtering and log file output.
 """
 
-version = "1.2.4"
+version = "1.2.5"
 
 import argparse
 import json
@@ -501,25 +502,32 @@ def main() -> int:
             record_game(range_stats[tc], game)
             record_game(yearly_stats[game['date'].year][tc], game)
 
-        report_lines.extend(build_section(range_label, range_stats))
-
         if len(yearly_stats) > 1:
             report_lines.extend([
-                "",
                 "",
                 "=" * TOTAL_WIDTH,
                 "  YEARLY BREAKDOWN (WITHIN RANGE)",
                 "=" * TOTAL_WIDTH,
             ])
-            for year in sorted(yearly_stats.keys(), reverse=True):
+            for year in sorted(yearly_stats.keys()):
                 report_lines.extend(build_section(str(year), yearly_stats[year]))
+
+            report_lines.extend([
+                "",
+                "",
+                "=" * TOTAL_WIDTH,
+                "  RANGE SUMMARY",
+                "=" * TOTAL_WIDTH,
+            ])
+
+        report_lines.extend(build_section(range_label, range_stats))
     else:
         d7 = now - timedelta(days=7)
         d30 = now - timedelta(days=30)
         d90 = now - timedelta(days=90)
         ytd_start = datetime(now.year, 1, 1, tzinfo=timezone.utc)
 
-        timeframes = ["7 Days", "30 Days", "90 Days", "Year to Date"]
+        timeframes = ["All Time", "Year to Date", "90 Days", "30 Days", "7 Days"]
         stats = {tf: {tc: new_bucket() for tc in TIME_CLASSES} for tf in timeframes}
         stats["Yearly"] = defaultdict(lambda: {tc: new_bucket() for tc in TIME_CLASSES})
 
@@ -528,31 +536,39 @@ def main() -> int:
             tc = game['time_class']
             year = gdate.year
 
-            if gdate >= d7:
-                record_game(stats["7 Days"][tc], game)
-            if gdate >= d30:
-                record_game(stats["30 Days"][tc], game)
-            if gdate >= d90:
-                record_game(stats["90 Days"][tc], game)
+            record_game(stats["All Time"][tc], game)
             if gdate >= ytd_start:
                 record_game(stats["Year to Date"][tc], game)
+            if gdate >= d90:
+                record_game(stats["90 Days"][tc], game)
+            if gdate >= d30:
+                record_game(stats["30 Days"][tc], game)
+            if gdate >= d7:
+                record_game(stats["7 Days"][tc], game)
 
             record_game(stats["Yearly"][year][tc], game)
 
-        for window in timeframes:
-            report_lines.extend(build_section(window, stats[window]))
-
         if stats["Yearly"]:
             report_lines.extend([
-                "",
                 "",
                 "=" * TOTAL_WIDTH,
                 "  YEARLY BREAKDOWN",
                 "=" * TOTAL_WIDTH,
             ])
 
-            for year in sorted(stats["Yearly"].keys(), reverse=True):
+            for year in sorted(stats["Yearly"].keys()):
                 report_lines.extend(build_section(str(year), stats["Yearly"][year]))
+
+        report_lines.extend([
+            "",
+            "",
+            "=" * TOTAL_WIDTH,
+            "  CUMULATIVE & ROLLING SUMMARIES",
+            "=" * TOTAL_WIDTH,
+        ])
+
+        for window in timeframes:
+            report_lines.extend(build_section(window, stats[window]))
 
     report_text = "\n".join(report_lines) + "\n"
     print("\n" + report_text)
