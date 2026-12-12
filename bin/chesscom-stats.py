@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # ==============================================================================
 # Script:      chesscom-stats.py
-# Version:     1.2.0
+# Version:     1.2.1
 # Author:      Tyrin R. Price
 # Copyright:   Copyright (C) 2026 Tyrin R. Price
 # License:     GNU General Public License v3.0 or later (GPL-3.0-or-later)
@@ -17,10 +17,10 @@ Fetches player archive data directly from the Chess.com Public API and tallies
 Win/Draw/Loss stats, Score (W + 0.5 * D) with Score %, player rating range
 (Low and Peak), and opponent rating summaries (Average, Lowest, and Peak with
 opponent names and W/L/D records) across rolling windows, yearly totals, or
-custom date ranges, with optional text-file export.
+custom date ranges, with optional log file output.
 """
 
-version = "1.2.0"
+version = "1.2.1"
 
 import argparse
 import json
@@ -143,8 +143,8 @@ def archive_in_range(archive_url, start_dt, end_dt):
     return True
 
 
-def build_default_filename(player, now, custom_range, days, start_dt, end_dt):
-    """Generate the default export filename based on player and date filter."""
+def build_log_filename(player, now, custom_range, days, start_dt, end_dt):
+    """Generate the log filename based on player and date filter."""
     date_tag = now.strftime("%Y-%m-%d")
     if not custom_range:
         return f"{player}_chesscom-stats_{date_tag}.txt"
@@ -154,20 +154,6 @@ def build_default_filename(player, now, custom_range, days, start_dt, end_dt):
     s_str = start_dt.strftime("%Y-%m-%d") if start_dt else "beginning"
     e_str = end_dt.strftime("%Y-%m-%d") if end_dt else date_tag
     return f"{player}_chesscom-stats_{s_str}_to_{e_str}.txt"
-
-
-def resolve_output_path(output_arg, player, now, custom_range, days, start_dt, end_dt):
-    """Resolve -o/--output argument into a concrete destination file path."""
-    default_name = build_default_filename(
-        player, now, custom_range, days, start_dt, end_dt
-    )
-    if output_arg == "AUTO":
-        return default_name
-
-    expanded = os.path.expanduser(output_arg)
-    if os.path.isdir(expanded) or output_arg.endswith(os.sep):
-        return os.path.join(expanded, default_name)
-    return expanded
 
 
 def new_bucket():
@@ -367,13 +353,10 @@ def main() -> int:
         help="Limit analysis to the last N days (UTC)",
     )
     parser.add_argument(
-        "-o",
-        "--output",
-        nargs="?",
-        const="AUTO",
-        default=None,
-        metavar="FILE",
-        help="Save report to a text file (uses default filename if FILE is omitted)",
+        "-l",
+        "--log",
+        action="store_true",
+        help="Save report to a log file (<player>_chesscom-stats_<date/range>.txt)",
     )
     parser.add_argument(
         "-v", "--version", action="version", version=f"%(prog)s {version}"
@@ -561,19 +544,16 @@ def main() -> int:
     report_text = "\n".join(report_lines) + "\n"
     print("\n" + report_text)
 
-    if args.output is not None:
-        out_path = resolve_output_path(
-            args.output, player, now, custom_range, args.days, start_dt, end_dt
+    if args.log:
+        log_filename = build_log_filename(
+            player, now, custom_range, args.days, start_dt, end_dt
         )
         try:
-            parent_dir = os.path.dirname(out_path)
-            if parent_dir:
-                os.makedirs(parent_dir, exist_ok=True)
-            with open(out_path, "w", encoding="utf-8") as f:
+            with open(log_filename, "w", encoding="utf-8") as f:
                 f.write(report_text)
-            print(f"Report saved to: {out_path}")
+            print(f"Log saved to: {log_filename}")
         except OSError as e:
-            print(f"Error saving report to '{out_path}': {e}", file=sys.stderr)
+            print(f"Error saving log to '{log_filename}': {e}", file=sys.stderr)
             return 1
 
     return 0
