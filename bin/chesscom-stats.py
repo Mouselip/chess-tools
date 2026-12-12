@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # ==============================================================================
 # Script:      chesscom-stats.py
-# Version:     1.2.2
+# Version:     1.2.3
 # Author:      Tyrin R. Price
 # Copyright:   Copyright (C) 2026 Tyrin R. Price
 # License:     GNU General Public License v3.0 or later (GPL-3.0-or-later)
@@ -17,10 +17,10 @@ Fetches player archive data directly from the Chess.com Public API and tallies
 Win/Draw/Loss stats, Score (W + 0.5 * D) with Score %, player rating range
 (Low and Peak), and opponent rating summaries (Average, Lowest, and Peak with
 opponent names and W/L/D records) across rolling windows, yearly totals, or
-custom date ranges, with optional log file output.
+custom date ranges, with optional rated-only filtering and log file output.
 """
 
-version = "1.2.2"
+version = "1.2.3"
 
 import argparse
 import json
@@ -226,7 +226,7 @@ def format_extreme_lines(label, target_rating, opponents, label_width=19):
     return lines
 
 
-def process_player_archives(player_name, start_dt=None, end_dt=None):
+def process_player_archives(player_name, start_dt=None, end_dt=None, rated_only=False):
     """Retrieves monthly archives for a player and processes game records."""
     player_lower = player_name.lower()
 
@@ -258,6 +258,9 @@ def process_player_archives(player_name, start_dt=None, end_dt=None):
             continue
 
         for game in month_data['games']:
+            if rated_only and not game.get('rated', False):
+                continue
+
             time_control = game.get('time_control')
             kind = classify_game(time_control)
 
@@ -345,6 +348,12 @@ def main() -> int:
         help="Limit analysis to the last N days (UTC)",
     )
     parser.add_argument(
+        "-r",
+        "--rated",
+        action="store_true",
+        help="Include rated games only",
+    )
+    parser.add_argument(
         "-l",
         "--log",
         action="store_true",
@@ -384,7 +393,9 @@ def main() -> int:
     if not player:
         parser.error("player username cannot be empty.")
 
-    games = process_player_archives(player, start_dt=start_dt, end_dt=end_dt)
+    games = process_player_archives(
+        player, start_dt=start_dt, end_dt=end_dt, rated_only=args.rated
+    )
 
     if not games:
         print(f"No games found for player '{player}'.")
@@ -400,9 +411,10 @@ def main() -> int:
     TOTAL_WIDTH = W_CLASS + W_WIN + W_DRAW + W_LOSS + W_TOT + W_SCORE + 15
     LABEL_COL = 19
 
+    rated_tag = " (Rated Only)" if args.rated else ""
     report_lines = [
         "=" * TOTAL_WIDTH,
-        f"  CHESS.COM STATS SUMMARY FOR: {player}",
+        f"  CHESS.COM STATS SUMMARY FOR: {player}{rated_tag}",
         "=" * TOTAL_WIDTH,
     ]
 
