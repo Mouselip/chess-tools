@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # ==============================================================================
 # Script:      chesscom-stats.py
-# Version:     1.2.5
+# Version:     1.3.0
 # Author:      Tyrin R. Price
 # Copyright:   Copyright (C) 2026 Tyrin R. Price
 # License:     GNU General Public License v3.0 or later (GPL-3.0-or-later)
@@ -18,10 +18,10 @@ Win/Draw/Loss stats, Score (W + 0.5 * D) with Score %, player rating range
 (Low and Peak), and opponent rating summaries (Average, Lowest, and Peak with
 opponent names and W/L/D records) across chronological yearly totals and
 All Time / YTD / 90d / 30d / 7d windows (or custom date ranges), with
-optional rated-only filtering and log file output.
+optional rating-category filtering, rated-only filtering, and log file output.
 """
 
-version = "1.2.5"
+version = "1.3.0"
 
 import argparse
 import json
@@ -46,7 +46,7 @@ socket.getaddrinfo = _ipv4_getaddrinfo
 
 # Chess.com API requires a custom User-Agent header
 HEADERS = {
-    'User-Agent': 'ChessComStatsScript/1.2 (Python urllib script)'
+    'User-Agent': 'ChessComStatsScript/1.3 (Python urllib script)'
 }
 
 # Chess.com result codes mapped to outcome types
@@ -103,6 +103,25 @@ def classify_game(time_control):
 
     except Exception:
         return None
+
+
+def parse_categories_arg(cat_str):
+    """Parse a comma-separated list of rating categories (daily, bullet, blitz, rapid)."""
+    parts = [p.strip().lower() for p in cat_str.split(",") if p.strip()]
+    if not parts:
+        raise argparse.ArgumentTypeError(
+            "Category list cannot be empty. Valid categories: daily, bullet, blitz, rapid"
+        )
+
+    invalid = [p for p in parts if p not in TIME_CLASSES]
+    if invalid:
+        raise argparse.ArgumentTypeError(
+            f"Invalid category '{', '.join(invalid)}'. Valid categories: daily, bullet, blitz, rapid"
+        )
+
+    # Deduplicate while preserving canonical TIME_CLASSES order
+    selected = set(parts)
+    return [tc for tc in TIME_CLASSES if tc in selected]
 
 
 def parse_date_arg(date_str, is_end=False):
@@ -227,13 +246,20 @@ def format_extreme_lines(label, target_rating, opponents, label_width=20):
     return lines
 
 
-def process_player_archives(player_name, start_dt=None, end_dt=None, rated_only=False):
+def process_player_archives(
+    player_name,
+    start_dt=None,
+    end_dt=None,
+    rated_only=False,
+    allowed_classes=None,
+):
     """
     Retrieves monthly archives for a player and processes game records.
     Returns (parsed_games, display_player_name).
     """
     player_lower = player_name.lower()
     display_player = player_name
+    target_classes = allowed_classes if allowed_classes is not None else TIME_CLASSES
 
     archives_url = f"https://api.chess.com/pub/player/{player_lower}/games/archives"
     print(f"Fetching archive index for '{player_name}'...")
@@ -269,7 +295,7 @@ def process_player_archives(player_name, start_dt=None, end_dt=None, rated_only=
             time_control = game.get('time_control')
             kind = classify_game(time_control)
 
-            if not kind or kind not in TIME_CLASSES:
+            if not kind or kind not in target_classes:
                 continue
 
             end_timestamp = game.get('end_time')
@@ -341,6 +367,14 @@ def main() -> int:
     )
     parser.add_argument("player", help="Chess.com username")
     parser.add_argument(
+        "-c",
+        "--category",
+        type=parse_categories_arg,
+        default=None,
+        metavar="CATEGORIES",
+        help="Comma-separated rating categories to include (daily,bullet,blitz,rapid)",
+    )
+    parser.add_argument(
         "--start",
         type=lambda s: parse_date_arg(s, is_end=False),
         help="Start date inclusive (YYYY-MM-DD, UTC)",
@@ -401,8 +435,14 @@ def main() -> int:
     if not player:
         parser.error("player username cannot be empty.")
 
+    allowed_classes = args.category if args.category is not None else TIME_CLASSES
+
     games, display_player = process_player_archives(
-        player, start_dt=start_dt, end_dt=end_dt, rated_only=args.rated
+        player,
+        start_dt=start_dt,
+        end_dt=end_dt,
+        rated_only=args.rated,
+        allowed_classes=allowed_classes,
     )
 
     if not games:
@@ -421,16 +461,22 @@ def main() -> int:
     player_rating_label = f"    {display_player} Rating:"
     LABEL_COL = max(19, len(player_rating_label) + 1)
 
-    rated_tag = " (Rated Only)" if args.rated else ""
+    filter_notes = []
+    if args.category is not None:
+        filter_notes.append(", ".join(c.capitalize() for c in allowed_classes))
+    if args.rated:
+        filter_notes.append("Rated Only")
+    filter_tag = f" ({'; '.join(filter_notes)})" if filter_notes else ""
+
     report_lines = [
         "=" * TOTAL_WIDTH,
-        f"  CHESS.COM STATS SUMMARY FOR: {display_player}{rated_tag}",
+        f"  CHESS.COM STATS SUMMARY FOR: {display_player}{filter_tag}",
         "=" * TOTAL_WIDTH,
     ]
 
     def build_section(section_label, tc_dict):
         active_classes = [
-            tc for tc in TIME_CLASSES
+            tc for tc in allowed_classes
             if (tc_dict[tc]['W'] + tc_dict[tc]['D'] + tc_dict[tc]['L']) > 0
         ]
         if not active_classes:
@@ -494,8 +540,8 @@ def main() -> int:
             e_str = end_dt.strftime('%Y-%m-%d') if end_dt else "Present"
             range_label = f"Date Range: {s_str} to {e_str} (UTC)"
 
-        range_stats = {tc: new_bucket() for tc in TIME_CLASSES}
-        yearly_stats = defaultdict(lambda: {tc: new_bucket() for tc in TIME_CLASSES})
+        range_stats = {tc: new_bucket() for tc in allowed_classes}
+        yearly_stats = defaultdict(lambda: {tc: new_bucket() for tc in allowed_classes})
 
         for game in games:
             tc = game['time_class']
@@ -528,8 +574,8 @@ def main() -> int:
         ytd_start = datetime(now.year, 1, 1, tzinfo=timezone.utc)
 
         timeframes = ["All Time", "Year to Date", "90 Days", "30 Days", "7 Days"]
-        stats = {tf: {tc: new_bucket() for tc in TIME_CLASSES} for tf in timeframes}
-        stats["Yearly"] = defaultdict(lambda: {tc: new_bucket() for tc in TIME_CLASSES})
+        stats = {tf: {tc: new_bucket() for tc in allowed_classes} for tf in timeframes}
+        stats["Yearly"] = defaultdict(lambda: {tc: new_bucket() for tc in allowed_classes})
 
         for game in games:
             gdate = game['date']
