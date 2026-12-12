@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # ==============================================================================
 # Script:      chesscom-stats.py
-# Version:     1.2.1
+# Version:     1.2.2
 # Author:      Tyrin R. Price
 # Copyright:   Copyright (C) 2026 Tyrin R. Price
 # License:     GNU General Public License v3.0 or later (GPL-3.0-or-later)
@@ -20,7 +20,7 @@ opponent names and W/L/D records) across rolling windows, yearly totals, or
 custom date ranges, with optional log file output.
 """
 
-version = "1.2.1"
+version = "1.2.2"
 
 import argparse
 import json
@@ -143,17 +143,9 @@ def archive_in_range(archive_url, start_dt, end_dt):
     return True
 
 
-def build_log_filename(player, now, custom_range, days, start_dt, end_dt):
-    """Generate the log filename based on player and date filter."""
-    date_tag = now.strftime("%Y-%m-%d")
-    if not custom_range:
-        return f"{player}_chesscom-stats_{date_tag}.txt"
-    if days is not None:
-        return f"{player}_chesscom-stats_last{days}d_{date_tag}.txt"
-
-    s_str = start_dt.strftime("%Y-%m-%d") if start_dt else "beginning"
-    e_str = end_dt.strftime("%Y-%m-%d") if end_dt else date_tag
-    return f"{player}_chesscom-stats_{s_str}_to_{e_str}.txt"
+def build_log_filename(player, now):
+    """Generate the log filename using a YYMMDD timestamp."""
+    return f"{player}_chesscom-stats_{now.strftime('%y%m%d')}.txt"
 
 
 def new_bucket():
@@ -356,7 +348,7 @@ def main() -> int:
         "-l",
         "--log",
         action="store_true",
-        help="Save report to a log file (<player>_chesscom-stats_<date/range>.txt)",
+        help="Save report to a log file (<player>_chesscom-stats_<YYMMDD>.txt)",
     )
     parser.add_argument(
         "-v", "--version", action="version", version=f"%(prog)s {version}"
@@ -545,9 +537,7 @@ def main() -> int:
     print("\n" + report_text)
 
     if args.log:
-        log_filename = build_log_filename(
-            player, now, custom_range, args.days, start_dt, end_dt
-        )
+        log_filename = build_log_filename(player, now)
         try:
             with open(log_filename, "w", encoding="utf-8") as f:
                 f.write(report_text)
