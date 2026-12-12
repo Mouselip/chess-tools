@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # ==============================================================================
 # Script:      chesscom-upsets.py
-# Version:     1.1.0
+# Version:     1.2.0
 # Author:      Tyrin R. Price
 # Copyright:   Copyright (C) 2026 Tyrin R. Price
 # License:     GNU General Public License v3.0 or later (GPL-3.0-or-later)
@@ -16,11 +16,12 @@
 Fetches player archive data directly from the Chess.com Public API and reports
 games lost against lower-rated opponents where the target player had greater
 than a specified Elo expected score probability (default: 75%, ~191 rating
-points), including opponent membership/account status checks, chronological
-sorting, category/date/rated filters, and optional log file output.
+points), including opponent membership/account status checks, tournament
+indicators, chronological sorting, category/date/rated filters, and optional
+log and PGN file output.
 """
 
-version = "1.1.0"
+version = "1.2.0"
 
 import argparse
 import json
@@ -44,7 +45,7 @@ socket.getaddrinfo = _ipv4_getaddrinfo
 
 # Chess.com API requires a custom User-Agent header
 HEADERS = {
-    'User-Agent': 'ChessComUpsetsScript/1.1 (Python urllib script)'
+    'User-Agent': 'ChessComUpsetsScript/1.2 (Python urllib script)'
 }
 
 # Chess.com result codes mapped to outcome types
@@ -106,6 +107,19 @@ def classify_game(time_control):
 def expected_score(player_rating, opp_rating):
     """Calculate standard Elo expected score probability for player vs. opponent."""
     return 1.0 / (1.0 + 10.0 ** ((opp_rating - player_rating) / 400.0))
+
+
+def is_tournament_game(game):
+    """Return True if the Chess.com game object belongs to a tournament."""
+    if game.get("tournament"):
+        return True
+    pgn = game.get("pgn") or ""
+    for line in pgn.splitlines():
+        if line.startswith('[Event "'):
+            return "tournament" in line.lower()
+        if not line.startswith("["):
+            break
+    return False
 
 
 def format_account_status(raw_status):
@@ -218,9 +232,9 @@ def archive_in_range(archive_url, start_dt, end_dt):
     return True
 
 
-def build_log_filename(player, now):
-    """Generate the log filename using a YYMMDD timestamp."""
-    return f"{player}_chesscom-upsets_{now.strftime('%y%m%d')}.txt"
+def build_output_filename(player, now, ext):
+    """Generate an output filename using a YYMMDD timestamp and given extension."""
+    return f"{player}_chesscom-upsets_{now.strftime('%y%m%d')}.{ext}"
 
 
 def process_player_archives(
@@ -325,6 +339,8 @@ def process_player_archives(
                 'opp_rating': opp_rating,
                 'expected_pct': exp_prob * 100.0,
                 'url': game.get('url') or '',
+                'is_tournament': is_tournament_game(game),
+                'pgn': (game.get('pgn') or '').strip(),
             })
 
     print("\nProcessing complete!\n")
@@ -382,6 +398,12 @@ def main() -> int:
         "--log",
         action="store_true",
         help="Save report to a log file (<player>_chesscom-upsets_<YYMMDD>.txt)",
+    )
+    parser.add_argument(
+        "-g",
+        "--pgn",
+        action="store_true",
+        help="Save matched upset games to a PGN file (<player>_chesscom-upsets_<YYMMDD>.pgn)",
     )
     parser.add_argument(
         "-v", "--version", action="version", version=f"%(prog)s {version}"
@@ -448,12 +470,13 @@ def main() -> int:
     W_OPP = max(max(len(g['opp_username']) for g in upsets), 8)
     W_STAT = max(max(len(g['status']) for g in upsets), 6)
     W_URL = max(max(len(g['url']) for g in upsets), 8)
+    W_TOURN = 1
 
     header = (
         f"  {'Date (UTC)':<{W_DATE}} | {'Category':<{W_CAT}} | "
         f"{display_player:>{W_PRAT}} | {'Opp Rtg':>{W_ORAT}} | "
         f"{'Exp %':>{W_EXP}} | {'Opponent':<{W_OPP}} | "
-        f"{'Status':<{W_STAT}} | {'Game URL':<{W_URL}}"
+        f"{'Status':<{W_STAT}} | {'Game URL':<{W_URL}} | {'T':<{W_TOURN}}"
     )
     TOTAL_WIDTH = len(header)
 
@@ -484,18 +507,19 @@ def main() -> int:
         date_str = g['date'].strftime("%Y-%m-%d")
         cat_str = g['time_class'].capitalize()
         exp_str = f"{g['expected_pct']:.1f}%"
+        tourn_str = "T" if g['is_tournament'] else ""
         report_lines.append(
             f"  {date_str:<{W_DATE}} | {cat_str:<{W_CAT}} | "
             f"{g['player_rating']:>{W_PRAT}} | {g['opp_rating']:>{W_ORAT}} | "
             f"{exp_str:>{W_EXP}} | {g['opp_username']:<{W_OPP}} | "
-            f"{g['status']:<{W_STAT}} | {g['url']:<{W_URL}}"
+            f"{g['status']:<{W_STAT}} | {g['url']:<{W_URL}} | {tourn_str:<{W_TOURN}}"
         )
 
     report_text = "\n".join(report_lines) + "\n"
     print("\n" + report_text)
 
     if args.log:
-        log_filename = build_log_filename(display_player, now)
+        log_filename = build_output_filename(display_player, now, "txt")
         try:
             with open(log_filename, "w", encoding="utf-8") as f:
                 f.write(report_text)
@@ -503,6 +527,20 @@ def main() -> int:
         except OSError as e:
             print(f"Error saving log to '{log_filename}': {e}", file=sys.stderr)
             return 1
+
+    if args.pgn:
+        pgn_entries = [g['pgn'] for g in upsets if g['pgn']]
+        if not pgn_entries:
+            print("Warning: No PGN data available for the matched games.", file=sys.stderr)
+        else:
+            pgn_filename = build_output_filename(display_player, now, "pgn")
+            try:
+                with open(pgn_filename, "w", encoding="utf-8") as f:
+                    f.write("\n\n".join(pgn_entries) + "\n")
+                print(f"PGN saved to: {pgn_filename} ({len(pgn_entries)} game(s))")
+            except OSError as e:
+                print(f"Error saving PGN to '{pgn_filename}': {e}", file=sys.stderr)
+                return 1
 
     return 0
 
