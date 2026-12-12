@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # ==============================================================================
 # Script:      chesscom-upsets.py
-# Version:     1.0.0
+# Version:     1.1.0
 # Author:      Tyrin R. Price
 # Copyright:   Copyright (C) 2026 Tyrin R. Price
 # License:     GNU General Public License v3.0 or later (GPL-3.0-or-later)
@@ -16,11 +16,11 @@
 Fetches player archive data directly from the Chess.com Public API and reports
 games lost against lower-rated opponents where the target player had greater
 than a specified Elo expected score probability (default: 75%, ~191 rating
-points), with chronological sorting, category/date/rated filters, and optional
-log file output.
+points), including opponent membership/account status checks, chronological
+sorting, category/date/rated filters, and optional log file output.
 """
 
-version = "1.0.0"
+version = "1.1.0"
 
 import argparse
 import json
@@ -44,7 +44,7 @@ socket.getaddrinfo = _ipv4_getaddrinfo
 
 # Chess.com API requires a custom User-Agent header
 HEADERS = {
-    'User-Agent': 'ChessComUpsetsScript/1.0 (Python urllib script)'
+    'User-Agent': 'ChessComUpsetsScript/1.1 (Python urllib script)'
 }
 
 # Chess.com result codes mapped to outcome types
@@ -106,6 +106,44 @@ def classify_game(time_control):
 def expected_score(player_rating, opp_rating):
     """Calculate standard Elo expected score probability for player vs. opponent."""
     return 1.0 / (1.0 + 10.0 ** ((opp_rating - player_rating) / 400.0))
+
+
+def format_account_status(raw_status):
+    """Normalize and shorten Chess.com account/membership status strings."""
+    if not raw_status:
+        return "unknown"
+
+    status = str(raw_status).strip().lower()
+    if status == "closed:fair_play_violations":
+        return "FPV"
+    if status == "closed:abuse":
+        return "abuse"
+    if status == "closed":
+        return "self-closed"
+    return status
+
+
+def fetch_opponent_statuses(upsets):
+    """Fetch and cache membership/account status for each unique opponent."""
+    unique_opps = sorted({g['opp_username'].lower() for g in upsets if g['opp_username']})
+    total = len(unique_opps)
+    statuses = {}
+
+    if total == 0:
+        return statuses
+
+    print(f"Checking membership status for {total} unique opponent(s)...")
+    for idx, opp_lower in enumerate(unique_opps, 1):
+        print(f"\rChecking opponent {idx}/{total}...", end="", flush=True)
+        profile_url = f"https://api.chess.com/pub/player/{opp_lower}"
+        profile_data = fetch_json(profile_url)
+        if profile_data and 'status' in profile_data:
+            statuses[opp_lower] = format_account_status(profile_data['status'])
+        else:
+            statuses[opp_lower] = "unknown"
+
+    print("\nStatus check complete!\n")
+    return statuses
 
 
 def parse_categories_arg(cat_str):
@@ -285,9 +323,7 @@ def process_player_archives(
                 'player_rating': player_rating,
                 'opp_username': opp.get('username') or 'Unknown',
                 'opp_rating': opp_rating,
-                'rating_diff': player_rating - opp_rating,
                 'expected_pct': exp_prob * 100.0,
-                'reason': res or 'loss',
                 'url': game.get('url') or '',
             })
 
@@ -399,22 +435,25 @@ def main() -> int:
         )
         return 0
 
+    opp_statuses = fetch_opponent_statuses(upsets)
+    for g in upsets:
+        g['status'] = opp_statuses.get(g['opp_username'].lower(), "unknown")
+
     # Dynamic column widths
     W_DATE = 12
     W_CAT = 8
     W_PRAT = max(len(display_player), 6)
     W_ORAT = 7
-    W_DIFF = 6
     W_EXP = 7
     W_OPP = max(max(len(g['opp_username']) for g in upsets), 8)
-    W_RES = max(max(len(g['reason']) for g in upsets), 6)
+    W_STAT = max(max(len(g['status']) for g in upsets), 6)
     W_URL = max(max(len(g['url']) for g in upsets), 8)
 
     header = (
         f"  {'Date (UTC)':<{W_DATE}} | {'Category':<{W_CAT}} | "
         f"{display_player:>{W_PRAT}} | {'Opp Rtg':>{W_ORAT}} | "
-        f"{'Diff':>{W_DIFF}} | {'Exp %':>{W_EXP}} | "
-        f"{'Opponent':<{W_OPP}} | {'Result':<{W_RES}} | {'Game URL':<{W_URL}}"
+        f"{'Exp %':>{W_EXP}} | {'Opponent':<{W_OPP}} | "
+        f"{'Status':<{W_STAT}} | {'Game URL':<{W_URL}}"
     )
     TOTAL_WIDTH = len(header)
 
@@ -444,13 +483,12 @@ def main() -> int:
     for g in upsets:
         date_str = g['date'].strftime("%Y-%m-%d")
         cat_str = g['time_class'].capitalize()
-        diff_str = f"+{g['rating_diff']}"
         exp_str = f"{g['expected_pct']:.1f}%"
         report_lines.append(
             f"  {date_str:<{W_DATE}} | {cat_str:<{W_CAT}} | "
             f"{g['player_rating']:>{W_PRAT}} | {g['opp_rating']:>{W_ORAT}} | "
-            f"{diff_str:>{W_DIFF}} | {exp_str:>{W_EXP}} | "
-            f"{g['opp_username']:<{W_OPP}} | {g['reason']:<{W_RES}} | {g['url']:<{W_URL}}"
+            f"{exp_str:>{W_EXP}} | {g['opp_username']:<{W_OPP}} | "
+            f"{g['status']:<{W_STAT}} | {g['url']:<{W_URL}}"
         )
 
     report_text = "\n".join(report_lines) + "\n"
