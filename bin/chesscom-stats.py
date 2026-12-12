@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # ==============================================================================
 # Script:      chesscom-stats.py
-# Version:     1.2.3
+# Version:     1.2.4
 # Author:      Tyrin R. Price
 # Copyright:   Copyright (C) 2026 Tyrin R. Price
 # License:     GNU General Public License v3.0 or later (GPL-3.0-or-later)
@@ -20,7 +20,7 @@ opponent names and W/L/D records) across rolling windows, yearly totals, or
 custom date ranges, with optional rated-only filtering and log file output.
 """
 
-version = "1.2.3"
+version = "1.2.4"
 
 import argparse
 import json
@@ -206,7 +206,7 @@ def summarize_extreme_opponents(opponents, target_rating):
     return len(matching), results
 
 
-def format_extreme_lines(label, target_rating, opponents, label_width=19):
+def format_extreme_lines(label, target_rating, opponents, label_width=20):
     """Format Opp Low or Opp Peak lines with opponent name(s) and W/L/D."""
     total_at_rating, opp_entries = summarize_extreme_opponents(opponents, target_rating)
     prefix = f"    {label} {target_rating}"
@@ -227,8 +227,12 @@ def format_extreme_lines(label, target_rating, opponents, label_width=19):
 
 
 def process_player_archives(player_name, start_dt=None, end_dt=None, rated_only=False):
-    """Retrieves monthly archives for a player and processes game records."""
+    """
+    Retrieves monthly archives for a player and processes game records.
+    Returns (parsed_games, display_player_name).
+    """
     player_lower = player_name.lower()
+    display_player = player_name
 
     archives_url = f"https://api.chess.com/pub/player/{player_lower}/games/archives"
     print(f"Fetching archive index for '{player_name}'...")
@@ -244,7 +248,7 @@ def process_player_archives(player_name, start_dt=None, end_dt=None, rated_only=
 
     if total_months == 0:
         print("No monthly archives fall within the specified date range.\n")
-        return []
+        return [], display_player
 
     print(f"Found {total_months} matching monthly archive(s). Processing games...\n")
 
@@ -290,6 +294,9 @@ def process_player_archives(player_name, start_dt=None, end_dt=None, rated_only=
             else:
                 continue
 
+            if me.get('username'):
+                display_player = me['username']
+
             res = me.get('result', '')
             if res in WIN_RESULTS:
                 outcome = 'W'
@@ -321,7 +328,7 @@ def process_player_archives(player_name, start_dt=None, end_dt=None, rated_only=
             })
 
     print("\nProcessing complete!\n")
-    return parsed_games
+    return parsed_games, display_player
 
 
 def main() -> int:
@@ -393,7 +400,7 @@ def main() -> int:
     if not player:
         parser.error("player username cannot be empty.")
 
-    games = process_player_archives(
+    games, display_player = process_player_archives(
         player, start_dt=start_dt, end_dt=end_dt, rated_only=args.rated
     )
 
@@ -409,12 +416,14 @@ def main() -> int:
     W_TOT = 8
     W_SCORE = 16
     TOTAL_WIDTH = W_CLASS + W_WIN + W_DRAW + W_LOSS + W_TOT + W_SCORE + 15
-    LABEL_COL = 19
+
+    player_rating_label = f"    {display_player} Rating:"
+    LABEL_COL = max(19, len(player_rating_label) + 1)
 
     rated_tag = " (Rated Only)" if args.rated else ""
     report_lines = [
         "=" * TOTAL_WIDTH,
-        f"  CHESS.COM STATS SUMMARY FOR: {player}{rated_tag}",
+        f"  CHESS.COM STATS SUMMARY FOR: {display_player}{rated_tag}",
         "=" * TOTAL_WIDTH,
     ]
 
@@ -450,9 +459,9 @@ def main() -> int:
             if p_ratings:
                 p_low = min(p_ratings)
                 p_peak = max(p_ratings)
-                lines.append(f"{'    Rating:':<{LABEL_COL}}| Low: {p_low} | Peak: {p_peak}")
+                lines.append(f"{player_rating_label:<{LABEL_COL}}| Low: {p_low} | Peak: {p_peak}")
             else:
-                lines.append(f"{'    Rating:':<{LABEL_COL}}| N/A")
+                lines.append(f"{player_rating_label:<{LABEL_COL}}| N/A")
 
             opponents = bucket['opponents']
             if opponents:
@@ -549,7 +558,7 @@ def main() -> int:
     print("\n" + report_text)
 
     if args.log:
-        log_filename = build_log_filename(player, now)
+        log_filename = build_log_filename(display_player, now)
         try:
             with open(log_filename, "w", encoding="utf-8") as f:
                 f.write(report_text)
