@@ -46,7 +46,7 @@ import requests
 import urllib3.util.connection as urllib3_cn
 import chess.pgn
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 HEADERS = {"User-Agent": "Mozilla/5.0"}
 
 
@@ -134,6 +134,30 @@ def extract_opponents_from_pgn_files(username, archive_dir):
                 elif black == username.lower():
                     opponents.add(white)
     return sorted(opponents)
+
+
+def find_game_url_for_opponent(opp_username, archive_dir):
+    """
+    Search local PGN files in archive_dir for a game involving opp_username
+    and return the game's [Link] header URL, or None if not found.
+    """
+    target = opp_username.lower()
+    for filename in sorted(os.listdir(archive_dir)):
+        if not filename.endswith(".pgn"):
+            continue
+        filepath = os.path.join(archive_dir, filename)
+        with open(filepath, "r", encoding="utf-8") as f:
+            while True:
+                game = chess.pgn.read_game(f)
+                if game is None:
+                    break
+                white = game.headers.get("White", "").lower()
+                black = game.headers.get("Black", "").lower()
+                if white == target or black == target:
+                    link = game.headers.get("Link", "").strip()
+                    if link:
+                        return link
+    return None
 
 
 def fetch_account_info(username):
@@ -358,6 +382,12 @@ def main():
                     last_error = "Unknown error"
                 errfile.write(f"{opp}: {last_error}\n")
                 print(f"⚠️  Failed to fetch {opp}: {last_error}")
+                if last_error == "Not found":
+                    game_url = find_game_url_for_opponent(opp, archive_dir)
+                    if game_url:
+                        print(f"   🔗 Game URL for {opp}: {game_url}")
+                    else:
+                        print(f"   ⚠️  No game URL found in archives for {opp}")
 
     print(f"\n✅ Account data saved to {data_file}")
     print(f"📄 Errors logged to {error_log}")
