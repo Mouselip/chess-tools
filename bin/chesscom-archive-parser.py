@@ -47,7 +47,7 @@ import requests
 import urllib3.util.connection as urllib3_cn
 import chess.pgn
 
-__version__ = "1.2.0"
+__version__ = "1.2.1"
 HEADERS = {"User-Agent": "Mozilla/5.0"}
 
 
@@ -163,30 +163,33 @@ def find_game_url_for_opponent(opp_username, archive_dir):
 
 def resolve_updated_username_from_game_url(game_url, target_username):
     """
-    Fetch the Chess.com game page at game_url and parse the current opponent
-    username (the player who is not target_username). Returns the lowercased
-    username string, or None if it cannot be resolved.
+    Query Chess.com's game callback endpoint derived from game_url
+    (e.g. https://www.chess.com/game/live/<id> ->
+    https://www.chess.com/callback/live/game/<id>) and extract the current
+    opponent username from game.pgnHeaders. Returns the lowercased username
+    string, or None if it cannot be resolved.
     """
     target = target_username.lower()
+    match = re.search(r"chess\.com/game/([^/]+)/([^/?#]+)", game_url)
+    if not match:
+        return None
+
+    game_type, game_id = match.group(1), match.group(2)
+    callback_url = f"https://www.chess.com/callback/{game_type}/game/{game_id}"
+
     try:
-        resp = requests.get(game_url, headers=HEADERS, timeout=15)
+        resp = requests.get(callback_url, headers=HEADERS, timeout=15)
         resp.raise_for_status()
-        html = resp.text
+        data = resp.json()
+        pgn_headers = data.get("game", {}).get("pgnHeaders", {})
+        white = str(pgn_headers.get("White", "")).strip().lower()
+        black = str(pgn_headers.get("Black", "")).strip().lower()
 
-        # Extract embedded PGN headers or JSON player usernames from the game page
-        candidates = set()
-
-        for tag in ("White", "Black"):
-            for match in re.finditer(rf'\[{tag}\s+(?:\\)?"([^"\\]+)(?:\\)?"\]', html):
-                candidates.add(match.group(1).strip().lower())
-
-        for match in re.finditer(r'"username"\s*:\s*"([^"]+)"', html):
-            candidates.add(match.group(1).strip().lower())
-
-        for candidate in candidates:
-            if candidate and candidate != target:
-                return candidate
-    except requests.RequestException:
+        if white == target and black:
+            return black
+        if black == target and white:
+            return white
+    except (requests.RequestException, ValueError):
         return None
     return None
 
