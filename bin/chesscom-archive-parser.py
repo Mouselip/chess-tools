@@ -38,6 +38,7 @@ Notes:
 
 import sys
 import os
+import re
 import socket
 import datetime
 import csv
@@ -46,7 +47,7 @@ import requests
 import urllib3.util.connection as urllib3_cn
 import chess.pgn
 
-__version__ = "1.1.1"
+__version__ = "1.2.0"
 HEADERS = {"User-Agent": "Mozilla/5.0"}
 
 
@@ -160,6 +161,36 @@ def find_game_url_for_opponent(opp_username, archive_dir):
     return None
 
 
+def resolve_updated_username_from_game_url(game_url, target_username):
+    """
+    Fetch the Chess.com game page at game_url and parse the current opponent
+    username (the player who is not target_username). Returns the lowercased
+    username string, or None if it cannot be resolved.
+    """
+    target = target_username.lower()
+    try:
+        resp = requests.get(game_url, headers=HEADERS, timeout=15)
+        resp.raise_for_status()
+        html = resp.text
+
+        # Extract embedded PGN headers or JSON player usernames from the game page
+        candidates = set()
+
+        for tag in ("White", "Black"):
+            for match in re.finditer(rf'\[{tag}\s+(?:\\)?"([^"\\]+)(?:\\)?"\]', html):
+                candidates.add(match.group(1).strip().lower())
+
+        for match in re.finditer(r'"username"\s*:\s*"([^"]+)"', html):
+            candidates.add(match.group(1).strip().lower())
+
+        for candidate in candidates:
+            if candidate and candidate != target:
+                return candidate
+    except requests.RequestException:
+        return None
+    return None
+
+
 def fetch_account_info(username):
     """
     Fetch account info for a single Chess.com username.
@@ -222,6 +253,75 @@ def is_transient_error(status_code):
     return False
 
 
+def fetch_with_retries(opp, reqfile, max_attempts=3):
+    """
+    Fetch account info for opp with bounded retries on transient errors.
+    Returns (info, last_error).
+    """
+    attempt = 0
+    success = False
+    last_error = None
+    info = None
+    had_error = False
+
+    while attempt < max_attempts and not success:
+        attempt += 1
+        info, error, status_code = fetch_account_info(opp)
+        now_str = datetime.datetime.now().isoformat(timespec="seconds")
+
+        if info is not None:
+            success = True
+            if had_error:
+                note = "resolved_after_retry"
+                reqfile.write(
+                    f"{now_str}|{opp}|{attempt}|SUCCESS|{status_code}|{note}\n"
+                )
+            break
+
+        last_error = error
+        transient = is_transient_error(status_code)
+        had_error = True
+
+        if transient:
+            note = f"transient_error:{error}"
+        else:
+            note = f"permanent_error:{error}"
+
+        reqfile.write(
+            f"{now_str}|{opp}|{attempt}|ERROR|{status_code}|{note}\n"
+        )
+
+        if not transient:
+            break
+
+        if attempt < max_attempts:
+            sleep_seconds = 10 * attempt
+            print(
+                f"   transient error for {opp} (status={status_code}), "
+                f"retrying in {sleep_seconds} seconds..."
+            )
+            time.sleep(sleep_seconds)
+
+    if success and info is not None:
+        return info, None
+    return None, last_error if last_error is not None else "Unknown error"
+
+
+def write_account_to_csvs(opp, info, writer, writer_fpv, writer_abuse, writer_self, errfile):
+    """Write a fetched account dict to the main CSV and appropriate closed CSV."""
+    writer.writerow(info)
+    status = str(info.get("Status", "")).strip().lower()
+    if status == "closed:fair_play_violations":
+        writer_fpv.writerow(info)
+    elif status == "closed:abuse":
+        writer_abuse.writerow(info)
+    elif status == "closed":
+        writer_self.writerow(info)
+    elif status.startswith("closed"):
+        print(f"⚠️  Unmatched closed status for {opp}: '{status}'")
+        errfile.write(f"{opp}: unmatched closed status '{status}'\n")
+
+
 def main():
     if len(sys.argv) == 2 and sys.argv[1] in ("-v", "--version"):
         print(f"chesscom-archive-parser v{__version__}")
@@ -266,10 +366,8 @@ def main():
 
     print("\n👥 Extracting opponent usernames...")
     opponents = extract_opponents_from_pgn_files(username, archive_dir)
-    with open(opponents_file, "w") as f:
-        for opp in opponents:
-            f.write(f"{opp}\n")
-    print(f"✅ Saved opponents to {opponents_file}")
+    resolved_opponents = set()
+    written_usernames = set()
 
     print("\n🌐 Fetching account info from Chess.com API...")
     with open(data_file, "w", newline="") as csvfile, \
@@ -306,93 +404,65 @@ def main():
         reqfile.write("timestamp|username|attempt|result|status_code|note\n")
 
         total = len(opponents)
-        max_attempts = 3
 
         for idx, opp in enumerate(opponents, start=1):
             print(f"[{idx}/{total}] Fetching: {opp}")
+            info, last_error = fetch_with_retries(opp, reqfile)
 
-            attempt = 0
-            success = False
-            last_error = None
-            info = None
-            had_error = False
-
-            while attempt < max_attempts and not success:
-                attempt += 1
-                info, error, status_code = fetch_account_info(opp)
-                now_str = datetime.datetime.now().isoformat(timespec="seconds")
-
-                if info is not None:
-                    # success on this attempt
-                    success = True
-                    if had_error:
-                        # only log success if there were prior errors
-                        note = "resolved_after_retry"
-                        reqfile.write(
-                            f"{now_str}|{opp}|{attempt}|SUCCESS|{status_code}|{note}\n"
-                        )
-                    break
-
-                # failure on this attempt
-                last_error = error
-                transient = is_transient_error(status_code)
-                had_error = True
-
-                if transient:
-                    note = f"transient_error:{error}"
-                else:
-                    note = f"permanent_error:{error}"
-
-                reqfile.write(
-                    f"{now_str}|{opp}|{attempt}|ERROR|{status_code}|{note}\n"
-                )
-
-                if not transient:
-                    # do not retry permanent errors
-                    break
-
-                if attempt < max_attempts:
-                    # bounded backoff
-                    sleep_seconds = 10 * attempt
-                    print(
-                        f"   transient error for {opp} (status={status_code}), "
-                        f"retrying in {sleep_seconds} seconds..."
+            if info is not None:
+                resolved_opponents.add(opp)
+                if opp not in written_usernames:
+                    write_account_to_csvs(
+                        opp, info, writer, writer_fpv, writer_abuse, writer_self, errfile
                     )
-                    time.sleep(sleep_seconds)
-
-            if success and info is not None:
-                writer.writerow(info)
-                status = str(info.get("Status", "")).strip().lower()
-                if status == "closed:fair_play_violations":
-                    writer_fpv.writerow(info)
-                elif status == "closed:abuse":
-                    writer_abuse.writerow(info)
-                elif status == "closed":
-                    writer_self.writerow(info)
-                elif status.startswith("closed"):
-                    print(
-                        f"⚠️  Unmatched closed status for {opp}: '{status}'"
-                    )
-                    errfile.write(
-                        f"{opp}: unmatched closed status '{status}'\n"
-                    )
+                    written_usernames.add(opp)
             else:
-                # only log here if it never succeeded
-                if last_error is None:
-                    last_error = "Unknown error"
                 print(f"⚠️  Failed to fetch {opp}: {last_error}")
                 if last_error == "Not found":
                     game_url = find_game_url_for_opponent(opp, archive_dir)
                     if game_url:
                         print(f"   🔗 Game URL for {opp}: {game_url}")
-                        errfile.write(f"{opp}: {last_error} ({game_url})\n")
+                        new_opp = resolve_updated_username_from_game_url(game_url, username)
+                        if new_opp and new_opp != opp:
+                            print(f"   🔄 Resolved updated username for {opp}: {new_opp}")
+                            errfile.write(
+                                f"{opp}: {last_error} | Game URL: {game_url} | Updated username: {new_opp}\n"
+                            )
+                            resolved_opponents.add(new_opp)
+                            if new_opp not in written_usernames:
+                                print(f"   🌐 Fetching updated username: {new_opp}")
+                                new_info, new_error = fetch_with_retries(new_opp, reqfile)
+                                if new_info is not None:
+                                    write_account_to_csvs(
+                                        new_opp, new_info, writer, writer_fpv, writer_abuse, writer_self, errfile
+                                    )
+                                    written_usernames.add(new_opp)
+                                else:
+                                    print(f"   ⚠️  Failed to fetch updated username {new_opp}: {new_error}")
+                                    errfile.write(
+                                        f"{new_opp} (resolved from {opp}): {new_error} | Game URL: {game_url}\n"
+                                    )
+                        else:
+                            print(f"   ⚠️  Could not resolve updated username from {game_url}")
+                            errfile.write(
+                                f"{opp}: {last_error} | Game URL: {game_url} | Updated username: unresolved\n"
+                            )
+                            resolved_opponents.add(opp)
                     else:
                         print(f"   ⚠️  No game URL found in archives for {opp}")
-                        errfile.write(f"{opp}: {last_error} (no game URL found in archives)\n")
+                        errfile.write(
+                            f"{opp}: {last_error} | Game URL: not found in archives | Updated username: unresolved\n"
+                        )
+                        resolved_opponents.add(opp)
                 else:
                     errfile.write(f"{opp}: {last_error}\n")
+                    resolved_opponents.add(opp)
 
-    print(f"\n✅ Account data saved to {data_file}")
+    with open(opponents_file, "w") as f:
+        for opp in sorted(resolved_opponents):
+            f.write(f"{opp}\n")
+    print(f"\n✅ Saved updated opponents to {opponents_file}")
+    print(f"✅ Account data saved to {data_file}")
     print(f"📄 Errors logged to {error_log}")
     print(f"📄 Request attempts logged to {request_log}")
     print(f"📄 FPV accounts saved to {fpv_file}")
