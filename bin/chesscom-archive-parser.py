@@ -46,7 +46,7 @@ import requests
 import urllib3.util.connection as urllib3_cn
 import chess.pgn
 
-__version__ = "1.1.0"
+__version__ = "1.1.1"
 HEADERS = {"User-Agent": "Mozilla/5.0"}
 
 
@@ -380,14 +380,17 @@ def main():
                 # only log here if it never succeeded
                 if last_error is None:
                     last_error = "Unknown error"
-                errfile.write(f"{opp}: {last_error}\n")
                 print(f"⚠️  Failed to fetch {opp}: {last_error}")
                 if last_error == "Not found":
                     game_url = find_game_url_for_opponent(opp, archive_dir)
                     if game_url:
                         print(f"   🔗 Game URL for {opp}: {game_url}")
+                        errfile.write(f"{opp}: {last_error} ({game_url})\n")
                     else:
                         print(f"   ⚠️  No game URL found in archives for {opp}")
+                        errfile.write(f"{opp}: {last_error} (no game URL found in archives)\n")
+                else:
+                    errfile.write(f"{opp}: {last_error}\n")
 
     print(f"\n✅ Account data saved to {data_file}")
     print(f"📄 Errors logged to {error_log}")
