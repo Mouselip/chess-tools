@@ -30,9 +30,10 @@ import urllib.request
 from pathlib import Path
 
 SCRIPT_NAME = Path(__file__).name
-VERSION = "1.1.1"
+VERSION = "1.2.0"
 
 API_MONTH_RE = re.compile(r"/games/(\d{4})/(\d{2})/?$")
+YYYY_MM_RE = re.compile(r"^\d{4}-\d{2}$")
 USER_AGENT = f"{SCRIPT_NAME}/{VERSION} (contact: local-cli)"
 MAX_WORKERS = 6
 REQUEST_TIMEOUT = 8
@@ -98,6 +99,25 @@ def clear_progress() -> None:
         sys.stderr.flush()
 
 
+def parse_yyyy_mm(value: str, option_name: str) -> str:
+    text = value.strip()
+    if not YYYY_MM_RE.match(text):
+        print(
+            f"Error: Invalid {option_name} value '{value}'; expected YYYY-MM.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    try:
+        datetime.datetime.strptime(text, "%Y-%m")
+    except ValueError:
+        print(
+            f"Error: Invalid {option_name} month in '{value}'; expected valid YYYY-MM.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    return text
+
+
 def fetch_json(url: str) -> dict | None:
     req = urllib.request.Request(
         url,
@@ -134,6 +154,27 @@ def archive_url_to_label(archive_url: str) -> tuple[str, str]:
         return archive_url.strip(), ""
     year, month = m.group(1), m.group(2)
     return f"{year}-{month}", f"{year}_{month}"
+
+
+def filter_archive_urls_by_range(
+    archive_urls: list[str],
+    start_ym: str | None,
+    stop_ym: str | None,
+) -> list[str]:
+    if not start_ym and not stop_ym:
+        return archive_urls
+
+    filtered: list[str] = []
+    for url in archive_urls:
+        label, _ = archive_url_to_label(url)
+        if not YYYY_MM_RE.match(label):
+            continue
+        if start_ym and label < start_ym:
+            continue
+        if stop_ym and label > stop_ym:
+            continue
+        filtered.append(url)
+    return filtered
 
 
 def fetch_player_archive_urls(username: str) -> list[str]:
@@ -372,6 +413,16 @@ def main() -> None:
         help="Optional file containing opponent usernames (one per line)",
     )
     parser.add_argument(
+        "--start",
+        metavar="YYYY-MM",
+        help="Start archive month (YYYY-MM) to download/scan",
+    )
+    parser.add_argument(
+        "--stop",
+        metavar="YYYY-MM",
+        help="Stop archive month (YYYY-MM) to download/scan",
+    )
+    parser.add_argument(
         "-t",
         "--tournament",
         action="store_true",
@@ -388,8 +439,19 @@ def main() -> None:
     )
     args = parser.parse_args()
 
+    start_ym = parse_yyyy_mm(args.start, "--start") if args.start is not None else None
+    stop_ym = parse_yyyy_mm(args.stop, "--stop") if args.stop is not None else None
+
+    if start_ym and stop_ym and start_ym > stop_ym:
+        print(
+            f"Error: --start ({start_ym}) cannot be later than --stop ({stop_ym}).",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
     target_user_lower = args.username.lower()
-    archive_urls = fetch_player_archive_urls(args.username)
+    all_archive_urls = fetch_player_archive_urls(args.username)
+    archive_urls = filter_archive_urls_by_range(all_archive_urls, start_ym, stop_ym)
 
     if args.fpv:
         fpv_path = Path(args.fpv)
@@ -409,6 +471,13 @@ def main() -> None:
         source_line,
         f"Found {len(archive_urls)} monthly archive(s) for '{args.username}'.",
     ]
+    if start_ym and stop_ym:
+        report_lines.append(f"Range: {start_ym} to {stop_ym}")
+    elif start_ym:
+        report_lines.append(f"Range: from {start_ym}")
+    elif stop_ym:
+        report_lines.append(f"Range: up to {stop_ym}")
+
     if args.tournament:
         report_lines.append("Filter: tournament games only")
     report_lines.append("")
