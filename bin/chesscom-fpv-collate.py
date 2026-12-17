@@ -30,7 +30,7 @@ import urllib.request
 from pathlib import Path
 
 SCRIPT_NAME = Path(__file__).name
-VERSION = "1.1.0"
+VERSION = "1.1.1"
 
 API_MONTH_RE = re.compile(r"/games/(\d{4})/(\d{2})/?$")
 USER_AGENT = f"{SCRIPT_NAME}/{VERSION} (contact: local-cli)"
@@ -339,7 +339,7 @@ def fetch_latest_archive_months(matched_opponents: list[str]) -> dict[str, str |
             latest_month_by_opp[opp_lower] = latest_ym
             completed += 1
             write_progress(
-                f"[{completed}/{total_opps}] Checking latest month for unique opponent ({opp_lower})..."
+                f"[{completed}/{total_opps}] Checking latest month for FPV account ({opp_lower})..."
             )
 
     clear_progress()
