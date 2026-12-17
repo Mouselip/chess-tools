@@ -30,12 +30,13 @@ import urllib.request
 from pathlib import Path
 
 SCRIPT_NAME = Path(__file__).name
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 
 API_MONTH_RE = re.compile(r"/games/(\d{4})/(\d{2})/?$")
 USER_AGENT = f"{SCRIPT_NAME}/{VERSION} (contact: local-cli)"
 MAX_WORKERS = 6
 REQUEST_TIMEOUT = 8
+FPV_STATUS = "closed:fair_play_violations"
 
 
 def _connect_ipv4(host: str, port: int, timeout: float | None) -> socket.socket:
@@ -216,6 +217,43 @@ def extract_opponents_from_games(
     return opponents
 
 
+def is_fpv_account(opponent_lower: str) -> tuple[str, bool]:
+    url = f"https://api.chess.com/pub/player/{opponent_lower}"
+    data = fetch_json(url)
+    if not data:
+        return opponent_lower, False
+    status = str(data.get("status", "")).strip().lower()
+    return opponent_lower, status == FPV_STATUS
+
+
+def filter_fpv_opponents(unique_opponents: set[str]) -> set[str]:
+    sorted_opps = sorted(unique_opponents)
+    total_opps = len(sorted_opps)
+    if not total_opps:
+        return set()
+
+    fpv_set: set[str] = set()
+    workers = min(MAX_WORKERS, total_opps)
+    completed = 0
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
+        futures = [
+            executor.submit(is_fpv_account, opp_lower)
+            for opp_lower in sorted_opps
+        ]
+        for fut in concurrent.futures.as_completed(futures):
+            opp_lower, is_fpv = fut.result()
+            if is_fpv:
+                fpv_set.add(opp_lower)
+            completed += 1
+            write_progress(
+                f"[{completed}/{total_opps}] Checking FPV status for unique opponent ({opp_lower})..."
+            )
+
+    clear_progress()
+    return fpv_set
+
+
 def is_tournament_game(game: dict) -> bool:
     tournament_val = game.get("tournament")
     if isinstance(tournament_val, str):
@@ -301,7 +339,7 @@ def fetch_latest_archive_months(matched_opponents: list[str]) -> dict[str, str |
             latest_month_by_opp[opp_lower] = latest_ym
             completed += 1
             write_progress(
-                f"[{completed}/{total_opps}] Checked archive month ({opp_lower})..."
+                f"[{completed}/{total_opps}] Checking latest month for unique opponent ({opp_lower})..."
             )
 
     clear_progress()
@@ -324,7 +362,7 @@ def main() -> None:
     print(f"{SCRIPT_NAME} v{VERSION}")
 
     parser = argparse.ArgumentParser(
-        description="Collate opponents from Chess.com monthly archives via the public API."
+        description="Collate FPV opponents from Chess.com monthly archives via the public API."
     )
     parser.add_argument("username", help="Target Chess.com username")
     parser.add_argument(
@@ -360,8 +398,12 @@ def main() -> None:
         monthly_games = fetch_all_monthly_games(archive_urls, progress_verb="Scanning")
     else:
         monthly_games = fetch_all_monthly_games(archive_urls, progress_verb="Fetching")
-        fpv_opponents = extract_opponents_from_games(monthly_games, target_user_lower)
-        source_line = f"Opponents: extracted from {len(archive_urls)} monthly archives ({len(fpv_opponents)} unique)"
+        all_opponents = extract_opponents_from_games(monthly_games, target_user_lower)
+        fpv_opponents = filter_fpv_opponents(all_opponents)
+        source_line = (
+            f"FPV accounts: {len(fpv_opponents)} found among "
+            f"{len(all_opponents)} unique opponents from {len(archive_urls)} monthly archives"
+        )
 
     report_lines: list[str] = [
         source_line,
