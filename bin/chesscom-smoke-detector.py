@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 #
-# smoke-detector.py (v2.2.0)
+# chesscom-smoke-detector.py (v2.2.1)
 # Chess.com fair play and rating manipulation screener: analyzes move
 # cadence, sharp-position engine alignment, and intentional losses to flag
 # suspicious indicators ("smoke") without providing definitive proof of
@@ -22,7 +22,7 @@
 # You should have received a copy of the GNU General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-__version__ = "2.2.0"
+__version__ = "2.2.1"
 __author__ = "Tyrin R. Price"
 __license__ = "GPL-3.0-or-later"
 
@@ -48,7 +48,7 @@ import chess.polyglot
 import chess.engine
 from scipy.stats import spearmanr
 
-USER_AGENT = "ChessCom-Forensic-Analyzer/2.2.0 (terminal-tool; python-chess)"
+USER_AGENT = "ChessCom-Forensic-Analyzer/2.2.1 (terminal-tool; python-chess)"
 DEFAULT_ENGINE_TIMEOUT = 8.0
 DEFAULT_HTTP_TIMEOUT = 15.0
 VALID_TC_CATEGORIES = {"bullet", "blitz", "rapid", "daily"}
@@ -498,7 +498,7 @@ def analyze_single_game_engine(
     depth: int,
     hash_mb_per_worker: int,
     engine_timeout: float
-) -> tuple[int, str, str, int, int, float, float, list[tuple[float, bool, int, int, int]], dict | None]:
+) -> tuple[int, str, str, int, int, float, float, list[tuple[float, bool, int, int, int]], dict | None, bool]:
     reader = None
     if os.path.exists(book_path):
         try:
@@ -517,6 +517,7 @@ def analyze_single_game_engine(
     opp = black if is_white else white
     date = headers.get("Date", "????.??.??")
     result_header = headers.get("Result", "*")
+    termination = headers.get("Termination", "").lower()
     link = headers.get("Link", "")
     game_tc = headers.get("TimeControl", target_tc)
 
@@ -643,47 +644,42 @@ def analyze_single_game_engine(
     max_engine_time = float(np.max(engine_times)) if engine_times else 0.0
 
     # -------------------------------------------------------------------------
-    # Thrown Game Red Flag Detector (Gated on Target Loss & Absolute Scores)
+    # Non-Losing Resignation Tracker (Pattern requires 4+ across sample)
     # -------------------------------------------------------------------------
     anomaly_flag = None
     target_lost = (is_white and result_header == "0-1") or (not is_white and result_header == "1-0")
+    is_resignation = ("resignation" in termination)
+    final_move_num = (ply + 1) // 2
 
-    if target_lost and len(decisions_eval_history) >= 10 and tc_category != "bullet":
-        final_d = decisions_eval_history[-1]
-        penultimate_d = decisions_eval_history[-2]
+    if target_lost and is_resignation and final_move_num >= 10 and tc_category != "bullet" and not board.is_game_over():
+        engine_check = spawn_engine(engine_path, hash_mb_per_worker)
+        engine_check, final_info, _ = safe_analyse_position(
+            engine_check, board, multipv=1, depth=depth, timeout=engine_timeout,
+            engine_path=engine_path, hash_mb=hash_mb_per_worker
+        )
+        try:
+            engine_check.quit()
+        except Exception:
+            pass
 
-        is_game_end_decision = (final_d["ply"] >= ply - 2)
+        if final_info and "score" in final_info[0]:
+            final_white_cp = final_info[0]["score"].white().score(mate_score=10000)
+            if final_white_cp is not None:
+                player_eval = final_white_cp if is_white else -final_white_cp
+                if player_eval >= -100:
+                    last_clock = prev_clocks.get(target_color)
+                    clock_repr = f"{int(last_clock//60)}m{int(last_clock%60):02d}s" if last_clock is not None else "Daily"
+                    anomaly_flag = {
+                        "game_idx": game_idx,
+                        "date": date,
+                        "opp": opp,
+                        "link": link,
+                        "move_num": final_move_num,
+                        "player_eval": f"{player_eval:+d} cp",
+                        "clock_left": clock_repr,
+                    }
 
-        if is_white:
-            prior_state_viable = (penultimate_d["after_white_score"] >= -100 or penultimate_d["best_white_score"] >= -100)
-            is_terminal_blunder = (final_d["eval_drop"] >= 600 or final_d["after_white_score"] <= -800)
-            eval_desc = f"-{final_d['eval_drop']} cp" if final_d["after_white_score"] > -8000 else "allowed mate"
-            prior_eval_str = f"{penultimate_d['after_white_score']} cp"
-        else:
-            prior_state_viable = (penultimate_d["after_white_score"] <= 100 or penultimate_d["best_white_score"] <= 100)
-            is_terminal_blunder = (final_d["eval_drop"] >= 600 or final_d["after_white_score"] >= 800)
-            eval_desc = f"-{final_d['eval_drop']} cp" if final_d["after_white_score"] < 8000 else "allowed mate"
-            prior_eval_str = f"{penultimate_d['after_white_score']} cp"
-
-        has_comfortable_clock = (final_d["curr_clock"] is not None and final_d["curr_clock"] >= 60.0) or (tc_category == "daily")
-        deliberate_time = final_d["time_spent"] >= 3.0 or tc_category == "daily"
-
-        if is_game_end_decision and prior_state_viable and is_terminal_blunder and has_comfortable_clock and deliberate_time:
-            clock_repr = f"{int(final_d['curr_clock']//60)}m{int(final_d['curr_clock']%60):02d}s" if final_d["curr_clock"] is not None else "Daily"
-            anomaly_flag = {
-                "game_idx": game_idx,
-                "date": date,
-                "opp": opp,
-                "link": link,
-                "blunder_move": final_d["move_num"],
-                "blunder_san": final_d["san"],
-                "eval_desc": eval_desc,
-                "prior_eval": prior_eval_str,
-                "clock_left": clock_repr,
-                "think_time": final_d["time_spent"]
-            }
-
-    return game_idx, date, opp, len(results), min_depth_reached, avg_engine_time, max_engine_time, results, anomaly_flag
+    return game_idx, date, opp, len(results), min_depth_reached, avg_engine_time, max_engine_time, results, anomaly_flag, target_lost
 
 def run_bullet_clock_analysis(username: str, target_tc: str, game_pgns: list[str]):
     print(f"\n[*] Step 3: Parsing clock timestamps across {len(game_pgns)} bullet games...")
@@ -885,19 +881,19 @@ def print_daily_report(username: str, target_tc: str, total_decisions: int, tota
     print(f"Engine Alignment Verdict:        {verdict}")
     print("=" * 80 + "\n")
 
-def print_detected_anomalies(anomalies: list[dict]):
-    if not anomalies:
+def print_detected_anomalies(anomalies: list[dict], total_losses: int):
+    if len(anomalies) < 4:
         return
+    rate_str = f"{len(anomalies)}/{total_losses} losses" if total_losses > 0 else f"{len(anomalies)} games"
     print("\n" + "!" * 80)
-    print(f"FORENSIC ALERT: {len(anomalies)} SUSPICIOUS RESULT MANIPULATION / THROWN GAME ANOMALIES DETECTED")
+    print(f"FORENSIC ALERT: PATTERN OF NON-LOSING RESIGNATIONS DETECTED ({rate_str})")
     print("!" * 80)
     for a in anomalies:
         print(f"  * Game #{a['game_idx']} ({a['date']} vs {a['opp']}):")
         if a.get("link"):
             print(f"     {a['link']}")
-        print(f"      - Position Viability: Prior move held stable eval ({a['prior_eval']})")
-        print(f"      - Terminal Collapse:  Move {a['blunder_move']}. {a['blunder_san']} ({a['eval_desc']})")
-        print(f"      - Non-Panic Clock:    {a['clock_left']} in reserve (Spent {a['think_time']:.1f}s calculating blunder)")
+        print(f"      - Resigned at:   Move {a['move_num']} (Eval: {a['player_eval']})")
+        print(f"      - Clock Reserve: {a['clock_left']}")
     print("!" * 80 + "\n")
 
 def run_forensic_analysis(
@@ -914,7 +910,7 @@ def run_forensic_analysis(
     export_pgn_path: str | None = None
 ):
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    print(f"smoke-detector.py v{__version__} ({now_str})")
+    print(f"chesscom-smoke-detector.py v{__version__} ({now_str})")
 
     tc_category = classify_time_control(target_tc)
 
@@ -964,6 +960,7 @@ def run_forensic_analysis(
     pooled_complexity_tiers = []
     all_results = []
     detected_anomalies = []
+    total_losses = 0
     total_decisions = 0
     processed_count = 0
 
@@ -987,10 +984,12 @@ def run_forensic_analysis(
         for future in as_completed(futures):
             processed_count += 1
             try:
-                g_idx, date, opp, game_decisions, min_depth_reached, avg_engine_t, max_engine_t, results, anomaly = future.result()
+                g_idx, date, opp, game_decisions, min_depth_reached, avg_engine_t, max_engine_t, results, anomaly, target_lost = future.result()
                 total_decisions += game_decisions
                 all_results.extend(results)
 
+                if target_lost:
+                    total_losses += 1
                 if anomaly:
                     detected_anomalies.append(anomaly)
 
@@ -1001,8 +1000,7 @@ def run_forensic_analysis(
 
                 depth_part = f"Min Depth: {min_depth_reached}" if min_depth_reached >= depth else f"Min Depth: {min_depth_reached} (CAPPED)"
                 timing_str = f"[Avg: {avg_engine_t:.2f}s/mv | Max Time: {max_engine_t:.2f}s | {depth_part}]"
-                flag_str = " [FLAG: THROWN_GAME_ANOMALY]" if anomaly else ""
-                print(f"  Finished [{processed_count}/{total_games}] Game #{g_idx} ({date} vs {opp}) -> +{game_decisions} decisions (Total: {total_decisions}) {timing_str}{flag_str}")
+                print(f"  Finished [{processed_count}/{total_games}] Game #{g_idx} ({date} vs {opp}) -> +{game_decisions} decisions (Total: {total_decisions}) {timing_str}")
             except Exception as e:
                 print(f"  [-] Error analyzing game: {e}", file=sys.stderr)
 
@@ -1011,7 +1009,7 @@ def run_forensic_analysis(
     else:
         print_behavioral_matrix_report(username, target_tc, total_decisions, total_games, matrix, pooled_times, pooled_complexity_tiers, all_results)
 
-    print_detected_anomalies(detected_anomalies)
+    print_detected_anomalies(detected_anomalies, total_losses)
 
 # -----------------------------------------------------------------------------
 # CLI Entry Point
@@ -1022,7 +1020,7 @@ if __name__ == "__main__":
     default_workers = min(12, os.cpu_count() or 1)
 
     parser = argparse.ArgumentParser(
-        description=f"smoke-detector (v{__version__}): Chess.com fair play and rating manipulation screener.",
+        description=f"chesscom-smoke-detector (v{__version__}): Chess.com fair play and rating manipulation screener.",
         usage="%(prog)s player tc [options]"
     )
     parser.add_argument("player", help="Target Chess.com username")
