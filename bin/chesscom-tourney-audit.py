@@ -221,4 +221,91 @@ def main() -> None:
             white = g.get("white", {})
             black = g.get("black", {})
 
-            if white.get("
+            if white.get("username", "").lower() == target_user:
+                me, opp = white, black
+            elif black.get("username", "").lower() == target_user:
+                me, opp = black, white
+            else:
+                continue
+
+            opp_rating = opp.get("rating", 0)
+            if args.min_rating is not None and opp_rating < args.min_rating:
+                continue
+            if args.max_rating is not None and opp_rating > args.max_rating:
+                continue
+
+            my_res_raw = me.get("result", "")
+            opp_res_raw = opp.get("result", "")
+            res = get_result(my_res_raw)
+            tc = g.get("time_class", "other")
+
+            stats["all"][res] += 1
+            if tc in stats:
+                stats[tc][res] += 1
+
+            opp_name = opp.get("username", "?")
+            matches.append(
+                {
+                    "url": g.get("url", ""),
+                    "tourn": g.get("tournament", "").rstrip("/").split("/")[-1],
+                    "tc": tc,
+                    "my_r": me.get("rating", 0),
+                    "opp": opp_name,
+                    "opp_r": opp_rating,
+                    "res": RESULT_TAGS[res],
+                    "outcome": format_outcome(
+                        args.username, opp_name, res, my_res_raw, opp_res_raw
+                    ),
+                }
+            )
+
+    if last_progress_len > 0:
+        print(f"\r{' ' * last_progress_len}\r", end="", file=sys.stderr, flush=True)
+
+    if args.min_rating is not None and args.max_rating is not None:
+        band = f"vs {args.min_rating}-{args.max_rating}"
+    elif args.min_rating is not None:
+        band = f"vs {args.min_rating}+"
+    elif args.max_rating is not None:
+        band = f"vs <= {args.max_rating}"
+    else:
+        band = "vs all opponents"
+
+    print(f"\n=== {args.username} | Tournament games {band} ===")
+    for k, v in stats.items():
+        total = v["W"] + v["L"] + v["D"]
+        if total == 0:
+            continue
+        score = (v["W"] + 0.5 * v["D"]) / total * 100
+        print(
+            f"  {k.capitalize():<7}: {total:3d} games | "
+            f"W:{v['W']:3d}  L:{v['L']:3d}  D:{v['D']:3d}  | Score: {score:5.1f}%"
+        )
+
+    if not matches:
+        print("\nNo matching tournament games found.")
+        return
+
+    if args.show == 0:
+        return
+
+    display_games = matches if args.show is None else matches[-args.show:]
+    if args.show is None or args.show >= len(matches):
+        header = f"\n--- All {len(matches)} matching tournament games ---"
+    else:
+        header = (
+            f"\n--- Most recent {len(display_games)} of {len(matches)} "
+            f"matching tournament games ---"
+        )
+
+    print(header)
+    for m in display_games:
+        print(
+            f"  [{m['res']}] {m['tc']:<6} | {m['tourn']:<26} | "
+            f"{m['my_r']} vs {m['opp']} ({m['opp_r']}) | "
+            f"{m['outcome']} | {m['url']}"
+        )
+
+
+if __name__ == "__main__":
+    main()
