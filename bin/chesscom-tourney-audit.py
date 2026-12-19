@@ -3,7 +3,7 @@
 chesscom-tourney-audit.py - Audit a Chess.com player's tournament game results
 against a specified opponent rating band via the Chess.com Published-Data API.
 
-Version:   1.0.2
+Version:   1.0.3
 Copyright: (C) 2026 Tyrin R. Price (Mouselip)
 License:   GNU General Public License v3.0 or later (GPL-3.0-or-later)
 
@@ -24,10 +24,11 @@ along with this program.  If not, see <https://www.gnu.org/licenses/>.
 import argparse
 import json
 import sys
+import time
 import urllib.request
 from urllib.error import HTTPError, URLError
 
-VERSION = "1.0.2"
+VERSION = "1.0.3"
 USER_AGENT = (
     f"chesscom-tourney-audit/{VERSION} (https://github.com/Mouselip/chess-tools)"
 )
@@ -50,11 +51,19 @@ RESULT_TAGS = {
 }
 
 
-def fetch_json(url: str) -> dict:
-    """Fetch JSON data from the Chess.com Published-Data API."""
+def fetch_json(url: str, retries: int = 3, timeout: int = 30) -> dict:
+    """Fetch JSON data from the Chess.com Published-Data API with retries."""
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-    with urllib.request.urlopen(req, timeout=20) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+    last_err = None
+    for attempt in range(1, retries + 1):
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except (HTTPError, URLError, TimeoutError, OSError) as e:
+            last_err = e
+            if attempt < retries:
+                time.sleep(attempt)
+    raise last_err
 
 
 def get_result(result_str: str) -> str:
@@ -162,7 +171,7 @@ def main() -> None:
             f"https://api.chess.com/pub/player/{target_user}/games/archives"
         )
         archives = archives_data.get("archives", [])
-    except (HTTPError, URLError) as e:
+    except (HTTPError, URLError, TimeoutError, OSError) as e:
         sys.exit(f"Failed to fetch archives for {args.username}: {e}")
 
     if args.months > 0:
@@ -196,7 +205,7 @@ def main() -> None:
 
         try:
             games = fetch_json(url).get("games", [])
-        except (HTTPError, URLError) as e:
+        except (HTTPError, URLError, TimeoutError, OSError) as e:
             print(f"\nWarning: skipping {url}: {e}", file=sys.stderr)
             last_progress_len = 0
             continue
