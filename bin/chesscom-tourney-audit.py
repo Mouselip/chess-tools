@@ -3,7 +3,7 @@
 chesscom-tourney-audit.py - Audit a Chess.com player's tournament game results
 against a specified opponent rating band via the Chess.com Published-Data API.
 
-Version:   1.0.1
+Version:   1.0.2
 Copyright: (C) 2026 Tyrin R. Price (Mouselip)
 License:   GNU General Public License v3.0 or later (GPL-3.0-or-later)
 
@@ -27,7 +27,7 @@ import sys
 import urllib.request
 from urllib.error import HTTPError, URLError
 
-VERSION = "1.0.1"
+VERSION = "1.0.2"
 USER_AGENT = (
     f"chesscom-tourney-audit/{VERSION} (https://github.com/Mouselip/chess-tools)"
 )
@@ -95,11 +95,11 @@ def build_parser() -> argparse.ArgumentParser:
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
             "Examples:\n"
-            "  chesscom-tourney-audit.py akiuara\n"
-            "  chesscom-tourney-audit.py akiuara --min-rating 900 --max-rating 1200\n"
-            "  chesscom-tourney-audit.py akiuara --min-rating 900 --max-rating 1200 --months 6\n"
-            "  chesscom-tourney-audit.py akiuara --show 25\n"
-            "  chesscom-tourney-audit.py akiuara --show 0\n"
+            "  chesscom-tourney-audit.py <username>\n"
+            "  chesscom-tourney-audit.py <username> --min-rating 900 --max-rating 1200\n"
+            "  chesscom-tourney-audit.py <username> --min-rating 900 --max-rating 1200 --months 6\n"
+            "  chesscom-tourney-audit.py <username> --show 25\n"
+            "  chesscom-tourney-audit.py <username> --show 0\n"
         ),
     )
     parser.add_argument("username", help="Target Chess.com username")
