@@ -32,14 +32,25 @@ from collections import defaultdict
 from pathlib import Path
 
 SCRIPT_NAME = Path(__file__).name
-VERSION = "1.3.3"
+VERSION = "2.0.0"
 
 API_MONTH_RE = re.compile(r"/games/(\d{4})/(\d{2})/?$")
 YYYY_MM_RE = re.compile(r"^\d{4}-\d{2}$")
 USER_AGENT = f"{SCRIPT_NAME}/{VERSION} (contact: local-cli)"
 MAX_WORKERS = 6
 REQUEST_TIMEOUT = 8
-FPV_STATUS = "closed:fair_play_violations"
+
+CLOSED_STATUS_MAP = {
+    "closed:fair_play_violations": "FPV",
+    "closed:abuse": "Abuse",
+    "closed": "closed",
+}
+CATEGORIES = ["FPV", "Abuse", "closed"]
+CATEGORY_SUFFIX = {
+    "FPV": "fpv",
+    "Abuse": "abuse",
+    "closed": "closed",
+}
 
 WIN_RESULTS = {"win"}
 DRAW_RESULTS = {
@@ -51,13 +62,6 @@ DRAW_RESULTS = {
     "timevsinsufficient",
 }
 TIME_CLASSES = ["daily", "bullet", "blitz", "rapid"]
-
-STATUS_MAP = {
-    "closed:fair_play_violations": "FPV",
-    "closed:abuse": "Abuse",
-    "closed": "closed",
-    "premium": "prem",
-}
 
 OUTCOME_TAG = {
     "W": "[WIN]",
@@ -87,7 +91,7 @@ def _connect_ipv4(host: str, port: int, timeout: float | None) -> socket.socket:
 
 
 class HelpOnErrorParser(argparse.ArgumentParser):
-    def error(self, message):
+    def error(self, message: str):
         self.print_help(sys.stderr)
         sys.stderr.write(f"\n{self.prog}: error: {message}\n")
         self.exit(2)
@@ -165,20 +169,6 @@ def fetch_json(url: str) -> dict | None:
     except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, OSError, ValueError):
         return None
     return data if isinstance(data, dict) else None
-
-
-def load_fpv_opponents(fpv_path: Path) -> set[str]:
-    if not fpv_path.is_file():
-        print(f"Error: Opponent list file not found at '{fpv_path}'.", file=sys.stderr)
-        sys.exit(1)
-
-    opponents: set[str] = set()
-    with fpv_path.open("r", encoding="utf-8", errors="replace") as fh:
-        for line in fh:
-            name = line.strip()
-            if name and not name.startswith("#"):
-                opponents.add(name.lower())
-    return opponents
 
 
 def archive_url_to_label(archive_url: str) -> tuple[str, str]:
@@ -309,18 +299,23 @@ def calculate_stats(games_tally: dict[str, int]) -> tuple[int, int, int, int, fl
     return wins, draws, losses, total, raw_score, score_pct
 
 
-def shorten_status(raw_status: str) -> str:
-    status_lower = raw_status.strip().lower()
-    return STATUS_MAP.get(status_lower, raw_status.strip())
+def is_tournament_game(game: dict) -> bool:
+    tournament_val = game.get("tournament")
+    if isinstance(tournament_val, str):
+        return bool(tournament_val.strip())
+    return bool(tournament_val)
 
 
 def extract_opponents_from_games(
     monthly_games: list[tuple[str, str, list[dict]]],
     target_user_lower: str,
+    tournament_only: bool = False,
 ) -> set[str]:
     opponents: set[str] = set()
     for _, _, games in monthly_games:
         for game in games:
+            if tournament_only and not is_tournament_game(game):
+                continue
             white_info = game.get("white")
             black_info = game.get("black")
             if not isinstance(white_info, dict) or not isinstance(black_info, dict):
@@ -339,155 +334,41 @@ def extract_opponents_from_games(
     return opponents
 
 
-def fetch_account_status(opponent_lower: str) -> tuple[str, str]:
+def fetch_closed_category(opponent_lower: str) -> tuple[str, str | None]:
     url = f"https://api.chess.com/pub/player/{opponent_lower}"
     data = fetch_json(url)
     if not data:
-        return opponent_lower, ""
-    status = str(data.get("status", "")).strip().lower()
-    return opponent_lower, status
+        return opponent_lower, None
+    raw_status = str(data.get("status", "")).strip().lower()
+    return opponent_lower, CLOSED_STATUS_MAP.get(raw_status)
 
 
-def fetch_all_opponent_statuses(unique_opponents: set[str]) -> dict[str, str]:
+def fetch_closed_opponents(unique_opponents: set[str]) -> dict[str, str]:
     sorted_opps = sorted(unique_opponents)
     total_opps = len(sorted_opps)
     if not total_opps:
         return {}
 
-    status_by_opp: dict[str, str] = {}
+    closed_by_opp: dict[str, str] = {}
     workers = min(MAX_WORKERS, total_opps)
     completed = 0
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
         futures = [
-            executor.submit(fetch_account_status, opp_lower)
+            executor.submit(fetch_closed_category, opp_lower)
             for opp_lower in sorted_opps
         ]
         for fut in concurrent.futures.as_completed(futures):
-            opp_lower, status = fut.result()
-            status_by_opp[opp_lower] = status
+            opp_lower, category = fut.result()
+            if category:
+                closed_by_opp[opp_lower] = category
             completed += 1
             write_progress(
                 f"[{completed}/{total_opps}] Checking status for unique opponent ({opp_lower})..."
             )
 
     clear_progress()
-    return status_by_opp
-
-
-def is_tournament_game(game: dict) -> bool:
-    tournament_val = game.get("tournament")
-    if isinstance(tournament_val, str):
-        return bool(tournament_val.strip())
-    return bool(tournament_val)
-
-
-def filter_games_for_opponents(
-    games: list[dict],
-    target_user_lower: str,
-    fpv_set: set[str],
-    label: str,
-    tournament_only: bool = False,
-) -> list[tuple[str, str, str, str, bool, str | None, str | None, str]]:
-    hits: list[tuple[str, str, str, str, bool, str | None, str | None, str]] = []
-    year = label[:4] if YYYY_MM_RE.match(label) else ""
-
-    for game in games:
-        white_info = game.get("white")
-        black_info = game.get("black")
-        if not isinstance(white_info, dict) or not isinstance(black_info, dict):
-            continue
-
-        white = str(white_info.get("username", "")).strip()
-        black = str(black_info.get("username", "")).strip()
-        game_url = str(game.get("url", "")).strip()
-        tournament_flag = is_tournament_game(game)
-
-        if tournament_only and not tournament_flag:
-            continue
-
-        w_lower = white.lower()
-        b_lower = black.lower()
-        opponent = ""
-        outcome: str | None = None
-
-        if w_lower == target_user_lower:
-            opponent = black
-            outcome = map_outcome(str(white_info.get("result", "")))
-        elif b_lower == target_user_lower:
-            opponent = white
-            outcome = map_outcome(str(black_info.get("result", "")))
-        else:
-            if w_lower in fpv_set:
-                opponent = white
-            elif b_lower in fpv_set:
-                opponent = black
-
-        if opponent and opponent.lower() in fpv_set:
-            time_class = classify_game(game.get("time_control"))
-            hits.append(
-                (opponent, white, black, game_url, tournament_flag, outcome, time_class, year)
-            )
-
-    hits.sort(key=lambda item: (item[0].lower(), item[3]))
-    return hits
-
-
-def collect_all_opponent_stats(
-    monthly_games: list[tuple[str, str, list[dict]]],
-    target_user_lower: str,
-    tournament_only: bool = False,
-) -> dict[str, dict]:
-    opp_stats: dict[str, dict] = {}
-    for label, _, games in monthly_games:
-        for game in games:
-            if tournament_only and not is_tournament_game(game):
-                continue
-
-            white_info = game.get("white")
-            black_info = game.get("black")
-            if not isinstance(white_info, dict) or not isinstance(black_info, dict):
-                continue
-
-            white = str(white_info.get("username", "")).strip()
-            black = str(black_info.get("username", "")).strip()
-            if not white or not black:
-                continue
-
-            w_lower = white.lower()
-            b_lower = black.lower()
-
-            if w_lower == target_user_lower and b_lower != target_user_lower:
-                opp_name = black
-                opp_lower = b_lower
-                outcome = map_outcome(str(white_info.get("result", "")))
-            elif b_lower == target_user_lower and w_lower != target_user_lower:
-                opp_name = white
-                opp_lower = w_lower
-                outcome = map_outcome(str(black_info.get("result", "")))
-            else:
-                continue
-
-            entry = opp_stats.get(opp_lower)
-            if entry is None:
-                entry = {
-                    "opponent": opp_name,
-                    "W": 0,
-                    "D": 0,
-                    "L": 0,
-                    "first_played": label if YYYY_MM_RE.match(label) else "",
-                    "last_played": label if YYYY_MM_RE.match(label) else "",
-                }
-                opp_stats[opp_lower] = entry
-
-            entry[outcome] += 1
-            if YYYY_MM_RE.match(label):
-                if not entry["first_played"] or label < entry["first_played"]:
-                    entry["first_played"] = label
-                if not entry["last_played"] or label > entry["last_played"]:
-                    entry["last_played"] = label
-
-    return opp_stats
+    return closed_by_opp
 
 
 def fetch_latest_archive_month(opponent_lower: str) -> tuple[str, str | None]:
@@ -526,7 +407,7 @@ def fetch_latest_archive_months(matched_opponents: list[str]) -> dict[str, str |
             latest_month_by_opp[opp_lower] = latest_ym
             completed += 1
             write_progress(
-                f"[{completed}/{total_opps}] Checking latest month for FPV account ({opp_lower})..."
+                f"[{completed}/{total_opps}] Checking latest month for closed account ({opp_lower})..."
             )
 
     clear_progress()
@@ -582,39 +463,30 @@ def format_wdl_section(section_label: str, tc_dict: dict[str, dict[str, int]]) -
 
 def build_wdl_report_lines(
     username: str,
-    overall_stats: dict[str, dict[str, int]],
-    yearly_stats: dict[str, dict[str, dict[str, int]]],
+    wdl_by_category: dict[str, dict[str, dict[str, int]]],
+    overall_wdl: dict[str, dict[str, int]],
 ) -> list[str]:
     total_width = 18 + 6 + 6 + 6 + 8 + 16 + 15
     lines: list[str] = [
         "",
         "=" * total_width,
-        f"  WDL SUMMARY VS. FPV ACCOUNTS FOR: {username}",
+        f"  WDL SUMMARY VS. CLOSED ACCOUNTS FOR: {username}",
         "=" * total_width,
     ]
-    lines.extend(format_wdl_section("Overall", overall_stats))
-
-    if yearly_stats:
-        lines.extend(
-            [
-                "",
-                "=" * total_width,
-                "  YEARLY BREAKDOWN",
-                "=" * total_width,
-            ]
-        )
-        for year in sorted(yearly_stats.keys(), reverse=True):
-            lines.extend(format_wdl_section(year, yearly_stats[year]))
-
+    for cat in CATEGORIES:
+        lines.extend(format_wdl_section(cat, wdl_by_category[cat]))
+    lines.extend(format_wdl_section("All Closed (Combined)", overall_wdl))
     return lines
 
 
-def write_opponents_csv(
-    csv_path: Path,
+def write_category_csvs(
+    username: str,
     opp_stats: dict[str, dict],
-    status_by_opp: dict[str, str],
+    closed_by_opp: dict[str, str],
     latest_month_by_opp: dict[str, str | None],
-) -> None:
+) -> list[Path]:
+    script_stem = Path(SCRIPT_NAME).stem
+    stamp = datetime.datetime.now().strftime("%y%m%d")
     checked_date = datetime.date.today().isoformat()
     fieldnames = [
         "opponent",
@@ -630,29 +502,41 @@ def write_opponents_csv(
         "last_active",
         "checked_date",
     ]
-    with csv_path.open("w", newline="", encoding="utf-8") as fh:
-        writer = csv.DictWriter(fh, fieldnames=fieldnames)
-        writer.writeheader()
-        for opp_lower in sorted(opp_stats.keys()):
-            entry = opp_stats[opp_lower]
-            w, d, l, total, score, score_pct = calculate_stats(entry)
-            raw_status = status_by_opp.get(opp_lower, "")
-            writer.writerow(
-                {
-                    "opponent": entry["opponent"],
-                    "status": shorten_status(raw_status),
-                    "wins": w,
-                    "draws": d,
-                    "losses": l,
-                    "total": total,
-                    "score": f"{score:.1f}",
-                    "score_pct": f"{score_pct:.1f}",
-                    "first_played": entry["first_played"],
-                    "last_played": entry["last_played"],
-                    "last_active": latest_month_by_opp.get(opp_lower) or "",
-                    "checked_date": checked_date,
-                }
-            )
+
+    written_paths: list[Path] = []
+    for cat in CATEGORIES:
+        cat_opps = sorted(
+            opp for opp in opp_stats.keys() if closed_by_opp.get(opp) == cat
+        )
+        if not cat_opps:
+            continue
+
+        csv_path = Path(f"{script_stem}-{username}-{stamp}-{CATEGORY_SUFFIX[cat]}.csv")
+        with csv_path.open("w", newline="", encoding="utf-8") as fh:
+            writer = csv.DictWriter(fh, fieldnames=fieldnames)
+            writer.writeheader()
+            for opp_lower in cat_opps:
+                entry = opp_stats[opp_lower]
+                w, d, l, total, score, score_pct = calculate_stats(entry)
+                writer.writerow(
+                    {
+                        "opponent": entry["opponent"],
+                        "status": cat,
+                        "wins": w,
+                        "draws": d,
+                        "losses": l,
+                        "total": total,
+                        "score": f"{score:.1f}",
+                        "score_pct": f"{score_pct:.1f}",
+                        "first_played": entry["first_played"],
+                        "last_played": entry["last_played"],
+                        "last_active": latest_month_by_opp.get(opp_lower) or "",
+                        "checked_date": checked_date,
+                    }
+                )
+        written_paths.append(csv_path)
+
+    return written_paths
 
 
 def default_log_filename(username: str) -> str:
@@ -661,49 +545,31 @@ def default_log_filename(username: str) -> str:
     return f"{script_stem}-{username}-{stamp}.log"
 
 
-def default_csv_filename(username: str) -> str:
-    script_stem = Path(SCRIPT_NAME).stem
-    stamp = datetime.datetime.now().strftime("%y%m%d")
-    return f"{script_stem}-{username}-{stamp}-opponents.csv"
-
-
 def main() -> None:
     print(f"{SCRIPT_NAME} v{VERSION}")
 
     parser = HelpOnErrorParser(
         description=(
-            "Collate games against closed:fair_play_violations (FPV) accounts "
-            "from Chess.com monthly archives via the public API."
+            "Collate games against closed Chess.com accounts (FPV, Abuse, closed) "
+            "from monthly archives via the public API."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
             "examples:\n"
             f"  {SCRIPT_NAME} <username>\n"
             f"  {SCRIPT_NAME} <username> --start 2025-01 --stop 2026-12 -w\n"
-            f"  {SCRIPT_NAME} <username> -w -l --csv\n"
-            f"  {SCRIPT_NAME} <username> -f known_fpv.txt -t -w\n"
+            f"  {SCRIPT_NAME} <username> -g -w -l --csv\n"
+            f"  {SCRIPT_NAME} <username> -t -w --csv\n"
             "\n"
-            "csv status codes:\n"
+            "tracked closure categories:\n"
             "  FPV    closed:fair_play_violations\n"
             "  Abuse  closed:abuse\n"
-            "  closed closed (no reason specified)\n"
-            "  prem   premium\n"
-            "  (other statuses are written as returned by the API)"
+            "  closed closed (no reason specified)"
         ),
     )
     parser.add_argument(
         "username",
         help="Target Chess.com username to scan.",
-    )
-    parser.add_argument(
-        "-f",
-        "--fpv",
-        metavar="FILE",
-        help=(
-            "Use a local file of opponent usernames (one per line; '#' lines ignored) "
-            "instead of querying every opponent's API status. "
-            "If combined with --csv, all opponents' statuses are still fetched."
-        ),
     )
     parser.add_argument(
         "--start",
@@ -719,28 +585,30 @@ def main() -> None:
         "-t",
         "--tournament",
         action="store_true",
-        help="Include only tournament games in the report, WDL summary, and CSV.",
+        help="Include only tournament games in the summary, game list, WDL tables, and CSVs.",
+    )
+    parser.add_argument(
+        "-g",
+        "--games",
+        action="store_true",
+        help="Print the chronological game-by-game list with closure tags and URLs.",
     )
     parser.add_argument(
         "-w",
         "--wdl",
         action="store_true",
         help=(
-            "Prefix each matched game with [WIN], [DRW], or [LST] and append "
-            "overall and yearly WDL/score summary tables broken down by time class."
+            "Append WDL/score summary tables by time class for each closure category "
+            "(and tag game lines with [WIN]/[DRW]/[LST] if -g/--games is set)."
         ),
     )
     parser.add_argument(
         "--csv",
-        nargs="?",
-        const="__DEFAULT__",
-        default=None,
-        metavar="FILE",
+        action="store_true",
         help=(
-            "Export all unique opponents in the scanned range to CSV with columns: "
-            "opponent, status, wins, draws, losses, total, score, score_pct, "
-            "first_played, last_played, last_active (FPV only), checked_date. "
-            "If FILE is omitted, defaults to <script>-<username>-YYMMDD-opponents.csv."
+            "Export matched closed opponents to up to three CSV files: "
+            "<script>-<username>-YYMMDD-{fpv,abuse,closed}.csv "
+            "(empty categories are skipped)."
         ),
     )
     parser.add_argument(
@@ -751,8 +619,8 @@ def main() -> None:
         default=None,
         metavar="FILE",
         help=(
-            "Write the full text report (including WDL tables if -w/--wdl is set) "
-            "to FILE. If FILE is omitted, defaults to <script>-<username>-YYMMDD.log."
+            "Write the full text report to FILE. "
+            "If FILE is omitted, defaults to <script>-<username>-YYMMDD.log."
         ),
     )
     args = parser.parse_args()
@@ -770,31 +638,21 @@ def main() -> None:
     target_user_lower = args.username.lower()
     all_archive_urls = fetch_player_archive_urls(args.username)
     archive_urls = filter_archive_urls_by_range(all_archive_urls, start_ym, stop_ym)
+    monthly_games = fetch_all_monthly_games(archive_urls, progress_verb="Fetching")
 
-    status_by_opp: dict[str, str] = {}
-    if args.fpv:
-        fpv_path = Path(args.fpv)
-        fpv_opponents = load_fpv_opponents(fpv_path)
-        source_line = f"FPV list: {fpv_path.name} ({len(fpv_opponents)} opponents)"
-        monthly_games = fetch_all_monthly_games(archive_urls, progress_verb="Scanning")
-        if args.csv is not None:
-            all_opponents = extract_opponents_from_games(monthly_games, target_user_lower)
-            status_by_opp = fetch_all_opponent_statuses(all_opponents)
-    else:
-        monthly_games = fetch_all_monthly_games(archive_urls, progress_verb="Fetching")
-        all_opponents = extract_opponents_from_games(monthly_games, target_user_lower)
-        status_by_opp = fetch_all_opponent_statuses(all_opponents)
-        fpv_opponents = {
-            opp for opp, status in status_by_opp.items() if status == FPV_STATUS
-        }
-        source_line = (
-            f"FPV accounts: {len(fpv_opponents)} found among "
-            f"{len(all_opponents)} unique opponents from {len(archive_urls)} monthly archives"
-        )
+    all_opponents = extract_opponents_from_games(
+        monthly_games,
+        target_user_lower,
+        tournament_only=args.tournament,
+    )
+    closed_by_opp = fetch_closed_opponents(all_opponents)
 
     report_lines: list[str] = [
-        source_line,
-        f"Found {len(archive_urls)} monthly archive(s) for '{args.username}'.",
+        (
+            f"Closed accounts: {len(closed_by_opp)} found among "
+            f"{len(all_opponents)} unique opponents from {len(archive_urls)} monthly archive(s)"
+        ),
+        f"Target user: {args.username}",
     ]
     if start_ym and stop_ym:
         report_lines.append(f"Range: {start_ym} to {stop_ym}")
@@ -802,7 +660,6 @@ def main() -> None:
         report_lines.append(f"Range: from {start_ym}")
     elif stop_ym:
         report_lines.append(f"Range: up to {stop_ym}")
-
     if args.tournament:
         report_lines.append("Filter: tournament games only")
     report_lines.append("")
@@ -810,70 +667,130 @@ def main() -> None:
     for line in report_lines:
         print(line)
 
-    total_matches = 0
-    matched_names_lower: set[str] = set()
+    matched_games_count = {cat: 0 for cat in CATEGORIES}
+    matched_opps_by_cat: dict[str, set[str]] = {cat: set() for cat in CATEGORIES}
+    opp_stats: dict[str, dict] = {}
     results_by_month: list[
-        tuple[str, str, list[tuple[str, str, str, str, bool, str | None, str | None, str]]]
+        tuple[str, str, list[tuple[str, str, str, str, str, bool, str | None, str | None]]]
     ] = []
 
+    wdl_by_category: dict[str, dict[str, dict[str, int]]] = {
+        cat: {tc: defaultdict(int) for tc in TIME_CLASSES} for cat in CATEGORIES
+    }
     overall_wdl: dict[str, dict[str, int]] = {tc: defaultdict(int) for tc in TIME_CLASSES}
-    yearly_wdl: dict[str, dict[str, dict[str, int]]] = defaultdict(
-        lambda: {tc: defaultdict(int) for tc in TIME_CLASSES}
-    )
 
     for label, played_ym, games in monthly_games:
-        hits = filter_games_for_opponents(
-            games,
-            target_user_lower,
-            fpv_opponents,
-            label,
-            tournament_only=args.tournament,
-        )
-        results_by_month.append((label, played_ym, hits))
-        total_matches += len(hits)
-        for opp, _, _, _, _, outcome, time_class, year in hits:
-            matched_names_lower.add(opp.lower())
-            if args.wdl and outcome and time_class in TIME_CLASSES:
-                overall_wdl[time_class][outcome] += 1
-                if year:
-                    yearly_wdl[year][time_class][outcome] += 1
+        month_hits: list[tuple[str, str, str, str, str, bool, str | None, str | None]] = []
+        for game in games:
+            tournament_flag = is_tournament_game(game)
+            if args.tournament and not tournament_flag:
+                continue
 
-    unique_matched = sorted(matched_names_lower)
-    latest_month_by_opp = fetch_latest_archive_months(unique_matched)
+            white_info = game.get("white")
+            black_info = game.get("black")
+            if not isinstance(white_info, dict) or not isinstance(black_info, dict):
+                continue
+
+            white = str(white_info.get("username", "")).strip()
+            black = str(black_info.get("username", "")).strip()
+            if not white or not black:
+                continue
+
+            w_lower = white.lower()
+            b_lower = black.lower()
+            if w_lower == target_user_lower and b_lower != target_user_lower:
+                opp_name = black
+                opp_lower = b_lower
+                outcome = map_outcome(str(white_info.get("result", "")))
+            elif b_lower == target_user_lower and w_lower != target_user_lower:
+                opp_name = white
+                opp_lower = w_lower
+                outcome = map_outcome(str(black_info.get("result", "")))
+            else:
+                continue
+
+            category = closed_by_opp.get(opp_lower)
+            if not category:
+                continue
+
+            game_url = str(game.get("url", "")).strip()
+            time_class = classify_game(game.get("time_control"))
+            matched_games_count[category] += 1
+            matched_opps_by_cat[category].add(opp_lower)
+
+            if args.wdl and time_class in TIME_CLASSES:
+                wdl_by_category[category][time_class][outcome] += 1
+                overall_wdl[time_class][outcome] += 1
+
+            entry = opp_stats.get(opp_lower)
+            if entry is None:
+                entry = {
+                    "opponent": opp_name,
+                    "W": 0,
+                    "D": 0,
+                    "L": 0,
+                    "first_played": label if YYYY_MM_RE.match(label) else "",
+                    "last_played": label if YYYY_MM_RE.match(label) else "",
+                }
+                opp_stats[opp_lower] = entry
+            entry[outcome] += 1
+            if YYYY_MM_RE.match(label):
+                if not entry["first_played"] or label < entry["first_played"]:
+                    entry["first_played"] = label
+                if not entry["last_played"] or label > entry["last_played"]:
+                    entry["last_played"] = label
+
+            month_hits.append(
+                (opp_name, category, white, black, game_url, tournament_flag, outcome, time_class)
+            )
+
+        month_hits.sort(key=lambda item: (item[0].lower(), item[4]))
+        results_by_month.append((label, played_ym, month_hits))
+
+    latest_month_by_opp: dict[str, str | None] = {}
+    if (args.games or args.csv) and opp_stats:
+        latest_month_by_opp = fetch_latest_archive_months(sorted(opp_stats.keys()))
 
     body_lines: list[str] = []
-    for label, played_ym, hits in results_by_month:
-        if not hits:
-            continue
-        body_lines.append(f"=== {label} ===")
-        for opp, white, black, game_url, is_tournament, outcome, _, _ in hits:
-            opp_lower = opp.lower()
-            latest_ym = latest_month_by_opp.get(opp_lower)
-            active_suffix = (
-                f"(last active {latest_ym})"
-                if latest_ym and played_ym and latest_ym != played_ym
-                else ""
-            )
-            white_disp = format_player(white, opp_lower, active_suffix)
-            black_disp = format_player(black, opp_lower, active_suffix)
 
-            prefix = f"{OUTCOME_TAG[outcome]} " if args.wdl and outcome else ""
-            line = f"  {prefix}{white_disp} vs. {black_disp}"
-            if is_tournament:
-                line += " (tournament)"
-            body_lines.append(line)
-            if game_url:
-                body_lines.append(f"    {game_url}")
-        body_lines.append("")
+    if args.games:
+        for label, played_ym, hits in results_by_month:
+            if not hits:
+                continue
+            body_lines.append(f"=== {label} ===")
+            for opp_name, category, white, black, game_url, is_tournament, outcome, _ in hits:
+                opp_lower = opp_name.lower()
+                latest_ym = latest_month_by_opp.get(opp_lower)
+                active_suffix = (
+                    f"(last active {latest_ym})"
+                    if latest_ym and played_ym and latest_ym != played_ym
+                    else ""
+                )
+                white_disp = format_player(white, opp_lower, active_suffix)
+                black_disp = format_player(black, opp_lower, active_suffix)
 
-    summary_line = (
-        f"Total matched games: {total_matches} "
-        f"({len(matched_names_lower)}/{len(fpv_opponents)} FPV opponents found)"
-    )
-    body_lines.append(summary_line)
+                wdl_prefix = f"{OUTCOME_TAG[outcome]} " if args.wdl and outcome else ""
+                line = f"  {wdl_prefix}[{category}] {white_disp} vs. {black_disp}"
+                if is_tournament:
+                    line += " (tournament)"
+                body_lines.append(line)
+                if game_url:
+                    body_lines.append(f"    {game_url}")
+            body_lines.append("")
+
+    body_lines.append("Closure Summary:")
+    total_games = 0
+    total_opps = 0
+    for cat in CATEGORIES:
+        g_count = matched_games_count[cat]
+        o_count = len(matched_opps_by_cat[cat])
+        total_games += g_count
+        total_opps += o_count
+        body_lines.append(f"  {cat:<6}: {g_count:>6} game(s) ({o_count:>5} unique opponent(s))")
+    body_lines.append(f"  {'Total':<6}: {total_games:>6} game(s) ({total_opps:>5} unique opponent(s))")
 
     if args.wdl:
-        body_lines.extend(build_wdl_report_lines(args.username, overall_wdl, yearly_wdl))
+        body_lines.extend(build_wdl_report_lines(args.username, wdl_by_category, overall_wdl))
 
     for line in body_lines:
         print(line)
@@ -889,20 +806,18 @@ def main() -> None:
         log_path.write_text("\n".join(full_report) + "\n", encoding="utf-8")
         print(f"Report written to {log_path}")
 
-    if args.csv is not None:
-        csv_name = (
-            default_csv_filename(args.username)
-            if args.csv == "__DEFAULT__"
-            else args.csv
+    if args.csv:
+        written = write_category_csvs(
+            args.username,
+            opp_stats,
+            closed_by_opp,
+            latest_month_by_opp,
         )
-        csv_path = Path(csv_name)
-        opp_stats = collect_all_opponent_stats(
-            monthly_games,
-            target_user_lower,
-            tournament_only=args.tournament,
-        )
-        write_opponents_csv(csv_path, opp_stats, status_by_opp, latest_month_by_opp)
-        print(f"Opponents CSV written to {csv_path}")
+        if written:
+            for path in written:
+                print(f"CSV written to {path}")
+        else:
+            print("No closed opponents matched; no CSV files created.")
 
 
 if __name__ == "__main__":
