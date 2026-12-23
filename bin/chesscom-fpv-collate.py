@@ -32,7 +32,7 @@ from collections import defaultdict
 from pathlib import Path
 
 SCRIPT_NAME = Path(__file__).name
-VERSION = "1.3.2"
+VERSION = "1.3.3"
 
 API_MONTH_RE = re.compile(r"/games/(\d{4})/(\d{2})/?$")
 YYYY_MM_RE = re.compile(r"^\d{4}-\d{2}$")
@@ -678,10 +678,10 @@ def main() -> None:
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
             "examples:\n"
-            f"  {SCRIPT_NAME} mouselip\n"
-            f"  {SCRIPT_NAME} mouselip --start 2025-01 --stop 2026-12 -w\n"
-            f"  {SCRIPT_NAME} mouselip -w -l --csv\n"
-            f"  {SCRIPT_NAME} mouselip -f known_fpv.txt -t -w\n"
+            f"  {SCRIPT_NAME} <username>\n"
+            f"  {SCRIPT_NAME} <username> --start 2025-01 --stop 2026-12 -w\n"
+            f"  {SCRIPT_NAME} <username> -w -l --csv\n"
+            f"  {SCRIPT_NAME} <username> -f known_fpv.txt -t -w\n"
             "\n"
             "csv status codes:\n"
             "  FPV    closed:fair_play_violations\n"
