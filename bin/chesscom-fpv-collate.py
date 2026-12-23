@@ -32,7 +32,7 @@ from collections import defaultdict
 from pathlib import Path
 
 SCRIPT_NAME = Path(__file__).name
-VERSION = "1.3.1"
+VERSION = "1.3.2"
 
 API_MONTH_RE = re.compile(r"/games/(\d{4})/(\d{2})/?$")
 YYYY_MM_RE = re.compile(r"^\d{4}-\d{2}$")
@@ -84,6 +84,13 @@ def _connect_ipv4(host: str, port: int, timeout: float | None) -> socket.socket:
     except Exception:
         sock.close()
         raise
+
+
+class HelpOnErrorParser(argparse.ArgumentParser):
+    def error(self, message):
+        self.print_help(sys.stderr)
+        sys.stderr.write(f"\n{self.prog}: error: {message}\n")
+        self.exit(2)
 
 
 class IPv4HTTPConnection(http.client.HTTPConnection):
@@ -663,7 +670,7 @@ def default_csv_filename(username: str) -> str:
 def main() -> None:
     print(f"{SCRIPT_NAME} v{VERSION}")
 
-    parser = argparse.ArgumentParser(
+    parser = HelpOnErrorParser(
         description=(
             "Collate games against closed:fair_play_violations (FPV) accounts "
             "from Chess.com monthly archives via the public API."
