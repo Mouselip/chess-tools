@@ -17,10 +17,12 @@
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 import argparse
+import concurrent.futures
 import csv
 import datetime
 import http.client
 import json
+import random
 import re
 import socket
 import ssl
@@ -32,14 +34,16 @@ from collections import defaultdict
 from pathlib import Path
 
 SCRIPT_NAME = Path(__file__).name
-VERSION = "2.0.1"
+VERSION = "2.0.2"
 
 API_MONTH_RE = re.compile(r"/games/(\d{4})/(\d{2})/?$")
 YYYY_MM_RE = re.compile(r"^\d{4}-\d{2}$")
 USER_AGENT = f"{SCRIPT_NAME}/{VERSION} (contact: local-cli)"
+MAX_WORKERS = 2
 REQUEST_TIMEOUT = 30
 MAX_RETRIES = 4
 RETRY_BACKOFF_SECONDS = 2.0
+SERIAL_FALLBACK_COOLDOWN = 5.0
 
 CLOSED_STATUS_MAP = {
     "closed:fair_play_violations": "FPV",
@@ -183,13 +187,13 @@ def fetch_json(url: str) -> tuple[dict | None, str | None]:
                         delay = float(retry_after) if retry_after else RETRY_BACKOFF_SECONDS * attempt
                     except ValueError:
                         delay = RETRY_BACKOFF_SECONDS * attempt
-                    time.sleep(max(delay, 1.0))
+                    time.sleep(max(delay, 1.0) + random.uniform(0.1, 0.75))
                     continue
             return None, last_err
         except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
             last_err = f"{type(exc).__name__}: {exc}"
             if attempt < MAX_RETRIES:
-                time.sleep(RETRY_BACKOFF_SECONDS * attempt)
+                time.sleep((RETRY_BACKOFF_SECONDS * attempt) + random.uniform(0.1, 0.75))
                 continue
             return None, last_err
     return None, last_err or "unknown error"
@@ -240,6 +244,19 @@ def fetch_player_archive_urls(username: str) -> list[str]:
     return [str(u).strip() for u in archives if str(u).strip()]
 
 
+def _fetch_monthly_games_one(
+    archive_url: str,
+) -> tuple[str, str, list[dict] | None, str | None]:
+    label, played_ym = archive_url_to_label(archive_url)
+    data, err = fetch_json(archive_url)
+    if data is None:
+        return label, played_ym, None, err or "unknown error"
+    games = data.get("games")
+    if not isinstance(games, list):
+        return label, played_ym, None, "missing/invalid games list"
+    return label, played_ym, [g for g in games if isinstance(g, dict)], None
+
+
 def fetch_all_monthly_games(
     archive_urls: list[str],
     progress_verb: str = "Fetching",
@@ -248,26 +265,46 @@ def fetch_all_monthly_games(
     if not total:
         return [], []
 
-    results: list[tuple[str, str, list[dict]]] = []
-    failures: list[tuple[str, str]] = []
+    results_by_idx: dict[int, tuple[str, str, list[dict]]] = {}
+    retry_queue: list[tuple[int, str, str]] = []
+    completed = 0
 
-    for idx, url in enumerate(archive_urls, start=1):
-        label, played_ym = archive_url_to_label(url)
-        write_progress(f"[{idx}/{total}] {progress_verb} {label}...")
-        data, err = fetch_json(url)
-        if data is None:
-            failures.append((label, err or "unknown error"))
-            results.append((label, played_ym, []))
-            continue
-        games = data.get("games")
-        if not isinstance(games, list):
-            failures.append((label, "missing/invalid games list"))
-            results.append((label, played_ym, []))
-            continue
-        results.append((label, played_ym, [g for g in games if isinstance(g, dict)]))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(MAX_WORKERS, total)) as executor:
+        future_to_item = {
+            executor.submit(_fetch_monthly_games_one, url): (idx, url)
+            for idx, url in enumerate(archive_urls)
+        }
+        for fut in concurrent.futures.as_completed(future_to_item):
+            idx, url = future_to_item[fut]
+            label, played_ym, games, err = fut.result()
+            completed += 1
+            write_progress(f"[{completed}/{total}] {progress_verb} {label}...")
+            if games is None:
+                retry_queue.append((idx, url, err or "unknown error"))
+                results_by_idx[idx] = (label, played_ym, [])
+            else:
+                results_by_idx[idx] = (label, played_ym, games)
+
+    failures: list[tuple[str, str]] = []
+    if retry_queue:
+        retry_queue.sort(key=lambda item: item[0])
+        clear_progress()
+        print(
+            f"Retrying {len(retry_queue)} failed archive fetch(es) serially...",
+            file=sys.stderr,
+        )
+        time.sleep(SERIAL_FALLBACK_COOLDOWN)
+        for r_idx, (idx, url, _) in enumerate(retry_queue, start=1):
+            label, played_ym = archive_url_to_label(url)
+            write_progress(f"[serial {r_idx}/{len(retry_queue)}] Retrying {label}...")
+            label, played_ym, games, err = _fetch_monthly_games_one(url)
+            if games is None:
+                failures.append((label, err or "unknown error"))
+            else:
+                results_by_idx[idx] = (label, played_ym, games)
 
     clear_progress()
-    return results, failures
+    return [results_by_idx[i] for i in range(total)], failures
 
 
 def classify_game(time_control: str | None) -> str | None:
@@ -355,6 +392,15 @@ def extract_opponents_from_games(
     return opponents
 
 
+def _fetch_closed_one(opp_lower: str) -> tuple[str, str | None, str | None]:
+    url = f"https://api.chess.com/pub/player/{opp_lower}"
+    data, err = fetch_json(url)
+    if data is None:
+        return opp_lower, None, err or "unknown error"
+    raw_status = str(data.get("status", "")).strip().lower()
+    return opp_lower, CLOSED_STATUS_MAP.get(raw_status), None
+
+
 def fetch_closed_opponents(
     unique_opponents: set[str],
 ) -> tuple[dict[str, str], list[tuple[str, str]]]:
@@ -364,52 +410,104 @@ def fetch_closed_opponents(
         return {}, []
 
     closed_by_opp: dict[str, str] = {}
-    failures: list[tuple[str, str]] = []
+    retry_opps: list[str] = []
+    completed = 0
 
-    for idx, opp_lower in enumerate(sorted_opps, start=1):
-        write_progress(
-            f"[{idx}/{total_opps}] Checking status for unique opponent ({opp_lower})..."
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(MAX_WORKERS, total_opps)) as executor:
+        futures = [executor.submit(_fetch_closed_one, opp_lower) for opp_lower in sorted_opps]
+        for fut in concurrent.futures.as_completed(futures):
+            opp_lower, category, err = fut.result()
+            completed += 1
+            write_progress(
+                f"[{completed}/{total_opps}] Checking status for unique opponent ({opp_lower})..."
+            )
+            if err is not None:
+                retry_opps.append(opp_lower)
+            elif category:
+                closed_by_opp[opp_lower] = category
+
+    failures: list[tuple[str, str]] = []
+    if retry_opps:
+        retry_opps.sort()
+        clear_progress()
+        print(
+            f"Retrying {len(retry_opps)} failed opponent status lookup(s) serially...",
+            file=sys.stderr,
         )
-        url = f"https://api.chess.com/pub/player/{opp_lower}"
-        data, err = fetch_json(url)
-        if data is None:
-            failures.append((opp_lower, err or "unknown error"))
-            continue
-        raw_status = str(data.get("status", "")).strip().lower()
-        category = CLOSED_STATUS_MAP.get(raw_status)
-        if category:
-            closed_by_opp[opp_lower] = category
+        time.sleep(SERIAL_FALLBACK_COOLDOWN)
+        for r_idx, opp_lower in enumerate(retry_opps, start=1):
+            write_progress(
+                f"[serial {r_idx}/{len(retry_opps)}] Retrying status ({opp_lower})..."
+            )
+            _, category, err = _fetch_closed_one(opp_lower)
+            if err is not None:
+                failures.append((opp_lower, err))
+            elif category:
+                closed_by_opp[opp_lower] = category
 
     clear_progress()
     return closed_by_opp, failures
+
+
+def _fetch_latest_archive_one(opp_lower: str) -> tuple[str, str | None, str | None]:
+    url = f"https://api.chess.com/pub/player/{opp_lower}/games/archives"
+    data, err = fetch_json(url)
+    if data is None:
+        return opp_lower, None, err or "unknown error"
+    archives = data.get("archives")
+    if not isinstance(archives, list) or not archives:
+        return opp_lower, None, None
+    last_url = str(archives[-1]).strip()
+    m = API_MONTH_RE.search(last_url)
+    return opp_lower, (f"{m.group(1)}_{m.group(2)}" if m else None), None
 
 
 def fetch_latest_archive_months(
     matched_opponents: list[str],
 ) -> tuple[dict[str, str | None], list[tuple[str, str]]]:
     latest_month_by_opp: dict[str, str | None] = {}
-    failures: list[tuple[str, str]] = []
     total_opps = len(matched_opponents)
     if not total_opps:
-        return latest_month_by_opp, failures
+        return latest_month_by_opp, []
 
-    for idx, opp_lower in enumerate(matched_opponents, start=1):
-        write_progress(
-            f"[{idx}/{total_opps}] Checking latest month for closed account ({opp_lower})..."
+    retry_opps: list[str] = []
+    completed = 0
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(MAX_WORKERS, total_opps)) as executor:
+        futures = [
+            executor.submit(_fetch_latest_archive_one, opp_lower)
+            for opp_lower in matched_opponents
+        ]
+        for fut in concurrent.futures.as_completed(futures):
+            opp_lower, latest_ym, err = fut.result()
+            completed += 1
+            write_progress(
+                f"[{completed}/{total_opps}] Checking latest month for closed account ({opp_lower})..."
+            )
+            if err is not None:
+                retry_opps.append(opp_lower)
+                latest_month_by_opp[opp_lower] = None
+            else:
+                latest_month_by_opp[opp_lower] = latest_ym
+
+    failures: list[tuple[str, str]] = []
+    if retry_opps:
+        retry_opps.sort()
+        clear_progress()
+        print(
+            f"Retrying {len(retry_opps)} failed latest-active lookup(s) serially...",
+            file=sys.stderr,
         )
-        url = f"https://api.chess.com/pub/player/{opp_lower}/games/archives"
-        data, err = fetch_json(url)
-        if data is None:
-            failures.append((opp_lower, err or "unknown error"))
-            latest_month_by_opp[opp_lower] = None
-            continue
-        archives = data.get("archives")
-        if not isinstance(archives, list) or not archives:
-            latest_month_by_opp[opp_lower] = None
-            continue
-        last_url = str(archives[-1]).strip()
-        m = API_MONTH_RE.search(last_url)
-        latest_month_by_opp[opp_lower] = f"{m.group(1)}_{m.group(2)}" if m else None
+        time.sleep(SERIAL_FALLBACK_COOLDOWN)
+        for r_idx, opp_lower in enumerate(retry_opps, start=1):
+            write_progress(
+                f"[serial {r_idx}/{len(retry_opps)}] Retrying latest month ({opp_lower})..."
+            )
+            _, latest_ym, err = _fetch_latest_archive_one(opp_lower)
+            if err is not None:
+                failures.append((opp_lower, err))
+            else:
+                latest_month_by_opp[opp_lower] = latest_ym
 
     clear_progress()
     return latest_month_by_opp, failures
