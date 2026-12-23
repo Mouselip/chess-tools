@@ -17,7 +17,6 @@
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 import argparse
-import concurrent.futures
 import csv
 import datetime
 import http.client
@@ -26,19 +25,21 @@ import re
 import socket
 import ssl
 import sys
+import time
 import urllib.error
 import urllib.request
 from collections import defaultdict
 from pathlib import Path
 
 SCRIPT_NAME = Path(__file__).name
-VERSION = "2.0.0"
+VERSION = "2.0.1"
 
 API_MONTH_RE = re.compile(r"/games/(\d{4})/(\d{2})/?$")
 YYYY_MM_RE = re.compile(r"^\d{4}-\d{2}$")
 USER_AGENT = f"{SCRIPT_NAME}/{VERSION} (contact: local-cli)"
-MAX_WORKERS = 6
-REQUEST_TIMEOUT = 8
+REQUEST_TIMEOUT = 30
+MAX_RETRIES = 4
+RETRY_BACKOFF_SECONDS = 2.0
 
 CLOSED_STATUS_MAP = {
     "closed:fair_play_violations": "FPV",
@@ -155,7 +156,7 @@ def parse_yyyy_mm(value: str, option_name: str) -> str:
     return text
 
 
-def fetch_json(url: str) -> dict | None:
+def fetch_json(url: str) -> tuple[dict | None, str | None]:
     req = urllib.request.Request(
         url,
         headers={
@@ -163,12 +164,35 @@ def fetch_json(url: str) -> dict | None:
             "Accept": "application/json",
         },
     )
-    try:
-        with URL_OPENER.open(req, timeout=REQUEST_TIMEOUT) as resp:
-            data = json.loads(resp.read().decode("utf-8", errors="replace"))
-    except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, OSError, ValueError):
-        return None
-    return data if isinstance(data, dict) else None
+    last_err: str | None = None
+    for attempt in range(1, MAX_RETRIES + 1):
+        try:
+            with URL_OPENER.open(req, timeout=REQUEST_TIMEOUT) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            if isinstance(data, dict):
+                return data, None
+            return None, "non-object JSON response"
+        except urllib.error.HTTPError as exc:
+            last_err = f"HTTP {exc.code}"
+            if exc.code == 404:
+                return None, last_err
+            if exc.code == 429 or 500 <= exc.code < 600:
+                if attempt < MAX_RETRIES:
+                    retry_after = exc.headers.get("Retry-After") if exc.headers else None
+                    try:
+                        delay = float(retry_after) if retry_after else RETRY_BACKOFF_SECONDS * attempt
+                    except ValueError:
+                        delay = RETRY_BACKOFF_SECONDS * attempt
+                    time.sleep(max(delay, 1.0))
+                    continue
+            return None, last_err
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+            last_err = f"{type(exc).__name__}: {exc}"
+            if attempt < MAX_RETRIES:
+                time.sleep(RETRY_BACKOFF_SECONDS * attempt)
+                continue
+            return None, last_err
+    return None, last_err or "unknown error"
 
 
 def archive_url_to_label(archive_url: str) -> tuple[str, str]:
@@ -202,9 +226,10 @@ def filter_archive_urls_by_range(
 
 def fetch_player_archive_urls(username: str) -> list[str]:
     url = f"https://api.chess.com/pub/player/{username.lower()}/games/archives"
-    data = fetch_json(url)
+    data, err = fetch_json(url)
     if not data:
-        print(f"Error: Failed to fetch archive list for '{username}'.", file=sys.stderr)
+        detail = f" ({err})" if err else ""
+        print(f"Error: Failed to fetch archive list for '{username}'{detail}.", file=sys.stderr)
         sys.exit(1)
 
     archives = data.get("archives")
@@ -215,45 +240,34 @@ def fetch_player_archive_urls(username: str) -> list[str]:
     return [str(u).strip() for u in archives if str(u).strip()]
 
 
-def fetch_monthly_games_worker(
-    archive_url: str,
-) -> tuple[str, str, list[dict]]:
-    label, played_ym = archive_url_to_label(archive_url)
-    data = fetch_json(archive_url)
-    if not data:
-        return label, played_ym, []
-    games = data.get("games")
-    if not isinstance(games, list):
-        return label, played_ym, []
-    return label, played_ym, [g for g in games if isinstance(g, dict)]
-
-
 def fetch_all_monthly_games(
     archive_urls: list[str],
     progress_verb: str = "Fetching",
-) -> list[tuple[str, str, list[dict]]]:
+) -> tuple[list[tuple[str, str, list[dict]]], list[tuple[str, str]]]:
     total = len(archive_urls)
     if not total:
-        return []
+        return [], []
 
-    results_by_idx: dict[int, tuple[str, str, list[dict]]] = {}
-    workers = min(MAX_WORKERS, total)
-    completed = 0
+    results: list[tuple[str, str, list[dict]]] = []
+    failures: list[tuple[str, str]] = []
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
-        future_to_idx = {
-            executor.submit(fetch_monthly_games_worker, url): idx
-            for idx, url in enumerate(archive_urls)
-        }
-        for fut in concurrent.futures.as_completed(future_to_idx):
-            idx = future_to_idx[fut]
-            label, played_ym, games = fut.result()
-            results_by_idx[idx] = (label, played_ym, games)
-            completed += 1
-            write_progress(f"[{completed}/{total}] {progress_verb} {label}...")
+    for idx, url in enumerate(archive_urls, start=1):
+        label, played_ym = archive_url_to_label(url)
+        write_progress(f"[{idx}/{total}] {progress_verb} {label}...")
+        data, err = fetch_json(url)
+        if data is None:
+            failures.append((label, err or "unknown error"))
+            results.append((label, played_ym, []))
+            continue
+        games = data.get("games")
+        if not isinstance(games, list):
+            failures.append((label, "missing/invalid games list"))
+            results.append((label, played_ym, []))
+            continue
+        results.append((label, played_ym, [g for g in games if isinstance(g, dict)]))
 
     clear_progress()
-    return [results_by_idx[i] for i in range(total)]
+    return results, failures
 
 
 def classify_game(time_control: str | None) -> str | None:
@@ -276,6 +290,13 @@ def classify_game(time_control: str | None) -> str | None:
         return "rapid"
     except Exception:
         return None
+
+
+def get_game_time_class(game: dict) -> str | None:
+    raw_tc = str(game.get("time_class", "")).strip().lower()
+    if raw_tc in TIME_CLASSES:
+        return raw_tc
+    return classify_game(game.get("time_control"))
 
 
 def map_outcome(result_code: str) -> str:
@@ -334,84 +355,64 @@ def extract_opponents_from_games(
     return opponents
 
 
-def fetch_closed_category(opponent_lower: str) -> tuple[str, str | None]:
-    url = f"https://api.chess.com/pub/player/{opponent_lower}"
-    data = fetch_json(url)
-    if not data:
-        return opponent_lower, None
-    raw_status = str(data.get("status", "")).strip().lower()
-    return opponent_lower, CLOSED_STATUS_MAP.get(raw_status)
-
-
-def fetch_closed_opponents(unique_opponents: set[str]) -> dict[str, str]:
+def fetch_closed_opponents(
+    unique_opponents: set[str],
+) -> tuple[dict[str, str], list[tuple[str, str]]]:
     sorted_opps = sorted(unique_opponents)
     total_opps = len(sorted_opps)
     if not total_opps:
-        return {}
+        return {}, []
 
     closed_by_opp: dict[str, str] = {}
-    workers = min(MAX_WORKERS, total_opps)
-    completed = 0
+    failures: list[tuple[str, str]] = []
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
-        futures = [
-            executor.submit(fetch_closed_category, opp_lower)
-            for opp_lower in sorted_opps
-        ]
-        for fut in concurrent.futures.as_completed(futures):
-            opp_lower, category = fut.result()
-            if category:
-                closed_by_opp[opp_lower] = category
-            completed += 1
-            write_progress(
-                f"[{completed}/{total_opps}] Checking status for unique opponent ({opp_lower})..."
-            )
+    for idx, opp_lower in enumerate(sorted_opps, start=1):
+        write_progress(
+            f"[{idx}/{total_opps}] Checking status for unique opponent ({opp_lower})..."
+        )
+        url = f"https://api.chess.com/pub/player/{opp_lower}"
+        data, err = fetch_json(url)
+        if data is None:
+            failures.append((opp_lower, err or "unknown error"))
+            continue
+        raw_status = str(data.get("status", "")).strip().lower()
+        category = CLOSED_STATUS_MAP.get(raw_status)
+        if category:
+            closed_by_opp[opp_lower] = category
 
     clear_progress()
-    return closed_by_opp
+    return closed_by_opp, failures
 
 
-def fetch_latest_archive_month(opponent_lower: str) -> tuple[str, str | None]:
-    url = f"https://api.chess.com/pub/player/{opponent_lower}/games/archives"
-    data = fetch_json(url)
-    if not data:
-        return opponent_lower, None
-
-    archives = data.get("archives")
-    if not isinstance(archives, list) or not archives:
-        return opponent_lower, None
-
-    last_url = str(archives[-1]).strip()
-    m = API_MONTH_RE.search(last_url)
-    if not m:
-        return opponent_lower, None
-    return opponent_lower, f"{m.group(1)}_{m.group(2)}"
-
-
-def fetch_latest_archive_months(matched_opponents: list[str]) -> dict[str, str | None]:
+def fetch_latest_archive_months(
+    matched_opponents: list[str],
+) -> tuple[dict[str, str | None], list[tuple[str, str]]]:
     latest_month_by_opp: dict[str, str | None] = {}
+    failures: list[tuple[str, str]] = []
     total_opps = len(matched_opponents)
     if not total_opps:
-        return latest_month_by_opp
+        return latest_month_by_opp, failures
 
-    workers = min(MAX_WORKERS, total_opps)
-    completed = 0
-
-    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
-        futures = [
-            executor.submit(fetch_latest_archive_month, opp_lower)
-            for opp_lower in matched_opponents
-        ]
-        for fut in concurrent.futures.as_completed(futures):
-            opp_lower, latest_ym = fut.result()
-            latest_month_by_opp[opp_lower] = latest_ym
-            completed += 1
-            write_progress(
-                f"[{completed}/{total_opps}] Checking latest month for closed account ({opp_lower})..."
-            )
+    for idx, opp_lower in enumerate(matched_opponents, start=1):
+        write_progress(
+            f"[{idx}/{total_opps}] Checking latest month for closed account ({opp_lower})..."
+        )
+        url = f"https://api.chess.com/pub/player/{opp_lower}/games/archives"
+        data, err = fetch_json(url)
+        if data is None:
+            failures.append((opp_lower, err or "unknown error"))
+            latest_month_by_opp[opp_lower] = None
+            continue
+        archives = data.get("archives")
+        if not isinstance(archives, list) or not archives:
+            latest_month_by_opp[opp_lower] = None
+            continue
+        last_url = str(archives[-1]).strip()
+        m = API_MONTH_RE.search(last_url)
+        latest_month_by_opp[opp_lower] = f"{m.group(1)}_{m.group(2)}" if m else None
 
     clear_progress()
-    return latest_month_by_opp
+    return latest_month_by_opp, failures
 
 
 def format_player(player_name: str, opponent_lower: str, suffix: str) -> str:
@@ -638,14 +639,17 @@ def main() -> None:
     target_user_lower = args.username.lower()
     all_archive_urls = fetch_player_archive_urls(args.username)
     archive_urls = filter_archive_urls_by_range(all_archive_urls, start_ym, stop_ym)
-    monthly_games = fetch_all_monthly_games(archive_urls, progress_verb="Fetching")
+    monthly_games, archive_failures = fetch_all_monthly_games(
+        archive_urls,
+        progress_verb="Fetching",
+    )
 
     all_opponents = extract_opponents_from_games(
         monthly_games,
         target_user_lower,
         tournament_only=args.tournament,
     )
-    closed_by_opp = fetch_closed_opponents(all_opponents)
+    closed_by_opp, profile_failures = fetch_closed_opponents(all_opponents)
 
     report_lines: list[str] = [
         (
@@ -714,7 +718,7 @@ def main() -> None:
                 continue
 
             game_url = str(game.get("url", "")).strip()
-            time_class = classify_game(game.get("time_control"))
+            time_class = get_game_time_class(game)
             matched_games_count[category] += 1
             matched_opps_by_cat[category].add(opp_lower)
 
@@ -748,8 +752,11 @@ def main() -> None:
         results_by_month.append((label, played_ym, month_hits))
 
     latest_month_by_opp: dict[str, str | None] = {}
+    latest_failures: list[tuple[str, str]] = []
     if (args.games or args.csv) and opp_stats:
-        latest_month_by_opp = fetch_latest_archive_months(sorted(opp_stats.keys()))
+        latest_month_by_opp, latest_failures = fetch_latest_archive_months(
+            sorted(opp_stats.keys())
+        )
 
     body_lines: list[str] = []
 
@@ -788,6 +795,22 @@ def main() -> None:
         total_opps += o_count
         body_lines.append(f"  {cat:<6}: {g_count:>6} game(s) ({o_count:>5} unique opponent(s))")
     body_lines.append(f"  {'Total':<6}: {total_games:>6} game(s) ({total_opps:>5} unique opponent(s))")
+
+    if archive_failures or profile_failures or latest_failures:
+        body_lines.append("")
+        body_lines.append("API Lookup Warnings:")
+        if archive_failures:
+            body_lines.append(f"  Failed archive month fetches: {len(archive_failures)}")
+            for label, err in archive_failures:
+                body_lines.append(f"    {label}: {err}")
+        if profile_failures:
+            body_lines.append(f"  Failed opponent status lookups: {len(profile_failures)}")
+            for opp, err in profile_failures:
+                body_lines.append(f"    {opp}: {err}")
+        if latest_failures:
+            body_lines.append(f"  Failed latest-active archive lookups: {len(latest_failures)}")
+            for opp, err in latest_failures:
+                body_lines.append(f"    {opp}: {err}")
 
     if args.wdl:
         body_lines.extend(build_wdl_report_lines(args.username, wdl_by_category, overall_wdl))
