@@ -32,7 +32,7 @@ from collections import defaultdict
 from pathlib import Path
 
 SCRIPT_NAME = Path(__file__).name
-VERSION = "1.3.0"
+VERSION = "1.3.1"
 
 API_MONTH_RE = re.compile(r"/games/(\d{4})/(\d{2})/?$")
 YYYY_MM_RE = re.compile(r"^\d{4}-\d{2}$")
@@ -664,36 +664,64 @@ def main() -> None:
     print(f"{SCRIPT_NAME} v{VERSION}")
 
     parser = argparse.ArgumentParser(
-        description="Collate FPV opponents from Chess.com monthly archives via the public API."
+        description=(
+            "Collate games against closed:fair_play_violations (FPV) accounts "
+            "from Chess.com monthly archives via the public API."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "examples:\n"
+            f"  {SCRIPT_NAME} mouselip\n"
+            f"  {SCRIPT_NAME} mouselip --start 2025-01 --stop 2026-12 -w\n"
+            f"  {SCRIPT_NAME} mouselip -w -l --csv\n"
+            f"  {SCRIPT_NAME} mouselip -f known_fpv.txt -t -w\n"
+            "\n"
+            "csv status codes:\n"
+            "  FPV    closed:fair_play_violations\n"
+            "  Abuse  closed:abuse\n"
+            "  closed closed (no reason specified)\n"
+            "  prem   premium\n"
+            "  (other statuses are written as returned by the API)"
+        ),
     )
-    parser.add_argument("username", help="Target Chess.com username")
+    parser.add_argument(
+        "username",
+        help="Target Chess.com username to scan.",
+    )
     parser.add_argument(
         "-f",
         "--fpv",
         metavar="FILE",
-        help="Optional file containing opponent usernames (one per line)",
+        help=(
+            "Use a local file of opponent usernames (one per line; '#' lines ignored) "
+            "instead of querying every opponent's API status. "
+            "If combined with --csv, all opponents' statuses are still fetched."
+        ),
     )
     parser.add_argument(
         "--start",
         metavar="YYYY-MM",
-        help="Start archive month (YYYY-MM) to download/scan",
+        help="Only scan archives from this month onward (inclusive, e.g., 2025-01).",
     )
     parser.add_argument(
         "--stop",
         metavar="YYYY-MM",
-        help="Stop archive month (YYYY-MM) to download/scan",
+        help="Only scan archives up to this month (inclusive, e.g., 2026-12).",
     )
     parser.add_argument(
         "-t",
         "--tournament",
         action="store_true",
-        help="Collate only tournament games",
+        help="Include only tournament games in the report, WDL summary, and CSV.",
     )
     parser.add_argument(
         "-w",
         "--wdl",
         action="store_true",
-        help="Tag matched games with W/D/L and append WDL summary tables",
+        help=(
+            "Prefix each matched game with [WIN], [DRW], or [LST] and append "
+            "overall and yearly WDL/score summary tables broken down by time class."
+        ),
     )
     parser.add_argument(
         "--csv",
@@ -701,7 +729,12 @@ def main() -> None:
         const="__DEFAULT__",
         default=None,
         metavar="FILE",
-        help="Write all unique opponents, statuses, and WDL to CSV (default: <script>-<username>-YYMMDD-opponents.csv)",
+        help=(
+            "Export all unique opponents in the scanned range to CSV with columns: "
+            "opponent, status, wins, draws, losses, total, score, score_pct, "
+            "first_played, last_played, last_active (FPV only), checked_date. "
+            "If FILE is omitted, defaults to <script>-<username>-YYMMDD-opponents.csv."
+        ),
     )
     parser.add_argument(
         "-l",
@@ -710,7 +743,10 @@ def main() -> None:
         const="__DEFAULT__",
         default=None,
         metavar="FILE",
-        help="Write clean report output to FILE (default: <script>-<username>-YYMMDD.log)",
+        help=(
+            "Write the full text report (including WDL tables if -w/--wdl is set) "
+            "to FILE. If FILE is omitted, defaults to <script>-<username>-YYMMDD.log."
+        ),
     )
     args = parser.parse_args()
 
