@@ -44,11 +44,29 @@ import datetime
 import csv
 import time
 import requests
+from requests.adapters import HTTPAdapter
+from urllib3.util import Retry
 import urllib3.util.connection as urllib3_cn
 import chess.pgn
 
-__version__ = "1.2.1"
-HEADERS = {"User-Agent": "Mozilla/5.0"}
+__version__ = "1.2.2"
+HEADERS = {"User-Agent": "chesscom-archive-parser (username: mouselip; contact: tyrin@example.com)"}
+
+
+def create_retry_session():
+    """Creates a requests session that automatically retries network failures."""
+    session = requests.Session()
+    session.headers.update(HEADERS)
+    retries = Retry(
+        total=3,
+        backoff_factor=1,
+        status_forcelist=[429, 500, 502, 503, 504],
+        raise_on_status=False,
+    )
+    adapter = HTTPAdapter(max_retries=retries)
+    session.mount("https://", adapter)
+    session.mount("http://", adapter)
+    return session
 
 
 def force_ipv4():
@@ -161,35 +179,23 @@ def find_game_url_for_opponent(opp_username, archive_dir):
     return None
 
 
-def resolve_updated_username_from_game_url(game_url, target_username):
-    """
-    Query Chess.com's game callback endpoint derived from game_url
-    (e.g. https://www.chess.com/game/live/<id> ->
-    https://www.chess.com/callback/live/game/<id>) and extract the current
-    opponent username from game.pgnHeaders. Returns the lowercased username
-    string, or None if it cannot be resolved.
-    """
-    target = target_username.lower()
-    match = re.search(r"chess\.com/game/([^/]+)/([^/?#]+)", game_url)
-    if not match:
+def resolve_updated_username_from_game_url(session, game_url, target_username, timeout=10):
+    """Queries /callback/live/game/<id> JSON pgnHeaders to recover an opponent's current username."""
+    if not game_url:
         return None
-
-    game_type, game_id = match.group(1), match.group(2)
-    callback_url = f"https://www.chess.com/callback/{game_type}/game/{game_id}"
-
+    game_id = game_url.rstrip("/").split("/")[-1]
+    callback_url = f"https://www.chess.com/callback/live/game/{game_id}"
     try:
-        resp = requests.get(callback_url, headers=HEADERS, timeout=15)
-        resp.raise_for_status()
-        data = resp.json()
-        pgn_headers = data.get("game", {}).get("pgnHeaders", {})
-        white = str(pgn_headers.get("White", "")).strip().lower()
-        black = str(pgn_headers.get("Black", "")).strip().lower()
-
-        if white == target and black:
-            return black
-        if black == target and white:
-            return white
-    except (requests.RequestException, ValueError):
+        resp = session.get(callback_url, timeout=timeout)
+        if resp.status_code != 200:
+            return None
+        payload = resp.json()
+        pgn_headers = payload.get("game", {}).get("pgnHeaders", {})
+        for key in ("White", "Black"):
+            name = pgn_headers.get(key)
+            if name and name.strip().lower() != target_username.lower():
+                return name.strip().lower()
+    except Exception:
         return None
     return None
 
@@ -372,6 +378,7 @@ def main():
     resolved_opponents = set()
     written_usernames = set()
 
+    session = create_retry_session()
     print("\n🌐 Fetching account info from Chess.com API...")
     with open(data_file, "w", newline="") as csvfile, \
          open(fpv_file, "w", newline="") as fpv_csv, \
@@ -425,7 +432,7 @@ def main():
                     game_url = find_game_url_for_opponent(opp, archive_dir)
                     if game_url:
                         print(f"   🔗 Game URL for {opp}: {game_url}")
-                        new_opp = resolve_updated_username_from_game_url(game_url, username)
+                        new_opp = resolve_updated_username_from_game_url(session, game_url, username)
                         if new_opp and new_opp != opp:
                             print(f"   🔄 Resolved updated username for {opp}: {new_opp}")
                             errfile.write(
