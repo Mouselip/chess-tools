@@ -52,7 +52,7 @@ from urllib3.util import Retry
 import urllib3.util.connection as urllib3_cn
 import chess.pgn
 
-__version__ = "1.3.0"
+__version__ = "1.3.1"
 MAX_WORKERS = 2
 API_MAX_ATTEMPTS = 4
 _thread_local = threading.local()
@@ -98,8 +98,7 @@ def validate_user_exists(username):
     """
     api_url = f"https://api.chess.com/pub/player/{username}"
     try:
-        http = session if session is not None else get_thread_session()
-        resp = http.get(api_url, timeout=10)
+        resp = requests.get(api_url, headers=HEADERS)
         if resp.status_code == 404:
             return False
         resp.raise_for_status()
@@ -226,7 +225,8 @@ def fetch_account_info(username, session=None):
     """
     api_url = f"https://api.chess.com/pub/player/{username}"
     try:
-        resp = requests.get(api_url, headers=HEADERS)
+        http = session if session is not None else get_thread_session()
+        resp = http.get(api_url, timeout=10)
         status_code = resp.status_code
         if status_code == 404:
             return None, "Not found", status_code
