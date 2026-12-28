@@ -43,13 +43,19 @@ import socket
 import datetime
 import csv
 import time
+import random
+import threading
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util import Retry
 import urllib3.util.connection as urllib3_cn
 import chess.pgn
 
-__version__ = "1.2.2"
+__version__ = "1.3.0"
+MAX_WORKERS = 2
+API_MAX_ATTEMPTS = 4
+_thread_local = threading.local()
 HEADERS = {"User-Agent": "chesscom-archive-parser (username: mouselip; contact: tyrin@example.com)"}
 
 
@@ -92,7 +98,8 @@ def validate_user_exists(username):
     """
     api_url = f"https://api.chess.com/pub/player/{username}"
     try:
-        resp = requests.get(api_url, headers=HEADERS)
+        http = session if session is not None else get_thread_session()
+        resp = http.get(api_url, timeout=10)
         if resp.status_code == 404:
             return False
         resp.raise_for_status()
@@ -200,7 +207,14 @@ def resolve_updated_username_from_game_url(session, game_url, target_username, t
     return None
 
 
-def fetch_account_info(username):
+def get_thread_session():
+    """Returns a per-thread requests.Session for safe parallel HTTP lookups."""
+    if not hasattr(_thread_local, "session"):
+        _thread_local.session = create_retry_session()
+    return _thread_local.session
+
+
+def fetch_account_info(username, session=None):
     """
     Fetch account info for a single Chess.com username.
 
@@ -413,12 +427,7 @@ def main():
         # request_log header
         reqfile.write("timestamp|username|attempt|result|status_code|note\n")
 
-        total = len(opponents)
-
-        for idx, opp in enumerate(opponents, start=1):
-            print(f"[{idx}/{total}] Fetching: {opp}")
-            info, last_error = fetch_with_retries(opp, reqfile)
-
+        def handle_account_result(opp, info, last_error):
             if info is not None:
                 resolved_opponents.add(opp)
                 if opp not in written_usernames:
@@ -426,47 +435,79 @@ def main():
                         opp, info, writer, writer_fpv, writer_abuse, writer_self, errfile
                     )
                     written_usernames.add(opp)
-            else:
-                print(f"⚠️  Failed to fetch {opp}: {last_error}")
-                if last_error == "Not found":
-                    game_url = find_game_url_for_opponent(opp, archive_dir)
-                    if game_url:
-                        print(f"   🔗 Game URL for {opp}: {game_url}")
-                        new_opp = resolve_updated_username_from_game_url(session, game_url, username)
-                        if new_opp and new_opp != opp:
-                            print(f"   🔄 Resolved updated username for {opp}: {new_opp}")
-                            errfile.write(
-                                f"{opp}: {last_error} | Game URL: {game_url} | Updated username: {new_opp}\n"
-                            )
-                            resolved_opponents.add(new_opp)
-                            if new_opp not in written_usernames:
-                                print(f"   🌐 Fetching updated username: {new_opp}")
-                                new_info, new_error = fetch_with_retries(new_opp, reqfile)
-                                if new_info is not None:
-                                    write_account_to_csvs(
-                                        new_opp, new_info, writer, writer_fpv, writer_abuse, writer_self, errfile
-                                    )
-                                    written_usernames.add(new_opp)
-                                else:
-                                    print(f"   ⚠️  Failed to fetch updated username {new_opp}: {new_error}")
-                                    errfile.write(
-                                        f"{new_opp} (resolved from {opp}): {new_error} | Game URL: {game_url}\n"
-                                    )
-                        else:
-                            print(f"   ⚠️  Could not resolve updated username from {game_url}")
-                            errfile.write(
-                                f"{opp}: {last_error} | Game URL: {game_url} | Updated username: unresolved\n"
-                            )
-                            resolved_opponents.add(opp)
-                    else:
-                        print(f"   ⚠️  No game URL found in archives for {opp}")
+                return
+
+            print(f"\n⚠️  Failed to fetch {opp}: {last_error}")
+            if last_error == "Not found":
+                game_url = find_game_url_for_opponent(opp, archive_dir)
+                if game_url:
+                    print(f"   🔗 Game URL for {opp}: {game_url}")
+                    new_opp = resolve_updated_username_from_game_url(session, game_url, username)
+                    if new_opp and new_opp != opp:
+                        print(f"   🔄 Resolved updated username for {opp}: {new_opp}")
                         errfile.write(
-                            f"{opp}: {last_error} | Game URL: not found in archives | Updated username: unresolved\n"
+                            f"{opp}: {last_error} | Game URL: {game_url} | Updated username: {new_opp}\n"
+                        )
+                        resolved_opponents.add(new_opp)
+                        if new_opp not in written_usernames:
+                            print(f"   🌐 Fetching updated username: {new_opp}")
+                            new_info, new_error = fetch_with_retries(new_opp, reqfile)
+                            if new_info is not None:
+                                write_account_to_csvs(
+                                    new_opp, new_info, writer, writer_fpv, writer_abuse, writer_self, errfile
+                                )
+                                written_usernames.add(new_opp)
+                            else:
+                                print(f"   ⚠️  Failed to fetch updated username {new_opp}: {new_error}")
+                                errfile.write(
+                                    f"{new_opp} (resolved from {opp}): {new_error} | Game URL: {game_url}\n"
+                                )
+                    else:
+                        print(f"   ⚠️  Could not resolve updated username from {game_url}")
+                        errfile.write(
+                            f"{opp}: {last_error} | Game URL: {game_url} | Updated username: unresolved\n"
                         )
                         resolved_opponents.add(opp)
                 else:
-                    errfile.write(f"{opp}: {last_error}\n")
+                    print(f"   ⚠️  No game URL found in archives for {opp}")
+                    errfile.write(
+                        f"{opp}: {last_error} | Game URL: not found in archives | Updated username: unresolved\n"
+                    )
                     resolved_opponents.add(opp)
+            else:
+                errfile.write(f"{opp}: {last_error}\n")
+                resolved_opponents.add(opp)
+
+        total = len(opponents)
+        failed_queue = []
+
+        # Pass 1: 2-worker parallel HTTP lookups
+        with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
+            futures = {executor.submit(fetch_account_info, opp): opp for opp in opponents}
+            for idx, future in enumerate(as_completed(futures), start=1):
+                opp = futures[future]
+                info, error, status_code = future.result()
+                print(f"\r[Pass 1: {idx}/{total}] {opp:25}", end="")
+                sys.stdout.flush()
+                if info is not None:
+                    handle_account_result(opp, info, None)
+                elif is_transient_error(status_code):
+                    failed_queue.append((opp, error, status_code))
+                else:
+                    now_str = datetime.datetime.now().isoformat(timespec='seconds')
+                    reqfile.write(f"{now_str}|{opp}|1|ERROR|{status_code}|permanent_error:{error}\n")
+                    handle_account_result(opp, None, error)
+
+        # Pass 2: serial fallback on main thread for transient errors
+        if failed_queue:
+            print(f"\n\nRetrying {len(failed_queue)} transient failure(s) serially...")
+            for idx, (opp, _, _) in enumerate(failed_queue, start=1):
+                print(f"\r[Pass 2: {idx}/{len(failed_queue)}] {opp:25}", end="")
+                sys.stdout.flush()
+                info, last_error = fetch_with_retries(opp, reqfile, max_attempts=API_MAX_ATTEMPTS)
+                handle_account_result(opp, info, last_error)
+                time.sleep(0.3)
+        print("")
 
     with open(opponents_file, "w") as f:
         for opp in sorted(resolved_opponents):
