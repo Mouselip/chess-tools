@@ -24,7 +24,7 @@ import urllib.error
 import urllib.request
 
 VERSION = "1.1.1"
-USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64; rv:133.0) Gecko/20100101 Firefox/133.0"
+USER_AGENT = "chesscom-tc-pref/1.1.1"
 
 _orig_getaddrinfo = socket.getaddrinfo
 

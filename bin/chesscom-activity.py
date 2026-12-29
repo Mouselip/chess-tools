@@ -27,7 +27,7 @@ import urllib.parse
 import urllib.request
 
 VERSION = "1.0.1"
-USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64; rv:133.0) Gecko/20100101 Firefox/133.0"
+USER_AGENT = "chesscom-activity/1.0.1 (contact: local-cli-audit)"
 TIME_CLASSES = ("bullet", "blitz", "rapid", "daily")
 
 

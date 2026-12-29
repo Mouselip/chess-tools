@@ -46,7 +46,7 @@ socket.getaddrinfo = _ipv4_getaddrinfo
 
 # Chess.com API requires a custom User-Agent header
 HEADERS = {
-    'User-Agent': "Mozilla/5.0 (X11; Linux x86_64; rv:133.0) Gecko/20100101 Firefox/133.0"
+    'User-Agent': 'ChessComStatsScript/1.3 (Python urllib script)'
 }
 
 # Chess.com result codes mapped to outcome types
