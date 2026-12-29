@@ -56,7 +56,7 @@ __version__ = "1.3.1"
 MAX_WORKERS = 2
 API_MAX_ATTEMPTS = 4
 _thread_local = threading.local()
-HEADERS = {"User-Agent": "chesscom-archive-parser (username: mouselip; contact: tyrin@example.com)"}
+HEADERS = {"User-Agent": "chesscom-archive-parser (username: mouselip)"}
 
 
 def create_retry_session():
